@@ -18,13 +18,14 @@ TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = {5785756965, 7605961809}  # владельцы; второй добавлен для теста
 DB_PATH = os.getenv("DB_PATH", "data.db")
 REF_BONUS = 100      # ₽ за одного одобренного друга
-LIMIT = 10           # одобренных заявок на один промокод
+LIMITS = [10, 10, 7]  # одобренных заявок на 1-й, 2-й и 3-й промокод
 REVIEWS = ""         # ссылка на отзывы; пустая строка скрывает её
 BASE = ("https://plus.yandex.ru/action/gift/45_perf?utm_source=DI&utm_medium=paid_performance"
         "&utm_content=goal-PL&utm_campaign=MSCAMP-1259")
 LINKS = [
     BASE + "&promocode=2E483E7LMA&erid=MvGzQC9JbZnS6fV7CYXYQCzv&clid=15448513",
     BASE + "&promocode=D49ZWMYB4P&erid=MvGzQC9JbZnS6fV7CY5HqbAb&clid=15559667",
+    BASE + "&promocode=EMOSM&erid=MvGzQC9JbZnS6fV7CXjqd1wM&clid=15585778",
 ]
 
 
@@ -77,7 +78,7 @@ def has_app(uid):
 
 def active_link():
     for i in range(len(LINKS)):
-        if one("SELECT COUNT(*) FROM apps WHERE link=? AND status='ok'", i)[0] < LIMIT:
+        if one("SELECT COUNT(*) FROM apps WHERE link=? AND status='ok'", i)[0] < LIMITS[i]:
             return i
     return None
 
@@ -122,7 +123,7 @@ def stats(uid):
 
 
 def due_users():
-    """Кому что-то должны: кольцо или реферальные деньги."""
+    """Кому что-то должны: ракету или реферальные деньги."""
     return q("SELECT * FROM users WHERE id IN ("
              "SELECT user_id FROM apps WHERE status='ok' AND paid=0 "
              "UNION SELECT referrer FROM rewards WHERE paid=0) ORDER BY id LIMIT 50")
@@ -172,7 +173,7 @@ async def safe_send(bot, chat_id, text, **kw):
 # ===== ПОЛЬЗОВАТЕЛЬ =====
 user_router = Router()
 user_router.message.filter(F.chat.type == "private")
-MAIN = kb(("💍 Кольцо за 100 звёзд", "ring"), ("💰 Заработок за друзей", "earn"))
+MAIN = kb(("🚀 Ракета в подарок", "ring"), ("💰 Заработок за друзей", "earn"))
 EXAMPLE = "2200 1234 5678 4788\nИванов Иван Иванович"
 SAFE = "Срок действия, CVV и коды из СМС мы НЕ спрашиваем."
 
@@ -225,10 +226,10 @@ async def country(c: CallbackQuery):
     if link is None:
         return await say(c, "Места по акции закончились.", MAIN)
     run("UPDATE users SET link=?, country=? WHERE id=?", link, c.data[2:], c.from_user.id)
-    await say(c, "💍 Получите 45 дней Яндекс Плюса и подарок в профиль Telegram.\n\n"
+    await say(c, "🚀 Получите 45 дней Яндекс Плюса и подарок в профиль Telegram.\n\n"
               f"1. Перейдите по ссылке:\n{LINKS[link]}\n\n"
               "2. Активируйте промокод\n3. Заберите 45 дней Яндекс Плюса\n"
-              "4. Переходите к следующему шагу для получения кольца.\n\n"
+              "4. Переходите к следующему шагу для получения ракеты.\n\n"
               "❗ После бесплатного периода подписка может стать платной. "
               "Отключите продление, если оно не нужно.",
               kb(("✅ Я активировал(а)", "done"), ("⬅️ Назад", "ring")), "skrin1.jpg")
@@ -369,7 +370,7 @@ async def finish(bot: Bot, admin_id: int, app_id: int, ok: bool, reason: str = "
     else:
         uid, ref = result
         if ok:
-            text = "🎉 Заявка одобрена! Админ отправит вам кольцо."
+            text = "🎉 Заявка одобрена! Админ отправит вам ракету."
         else:
             text = "❌ Заявка отклонена."
             if reason:
@@ -428,7 +429,7 @@ async def card(c: CallbackQuery):
     await c.message.answer(
         f"{name(u, uid)}\nСвязь: tg://user?id={uid}\n"
         f"Карта: {u['card'] or 'не указана'}\nФИО: {u['fio'] or '—'}\n\n"
-        f"Кольцо: {'нужно отправить' if ring else '—'}\nК выплате: {money}₽\n"
+        f"Ракета: {'нужно отправить' if ring else '—'}\nК выплате: {money}₽\n"
         f"Друзей одобрено: {n}, начислено всего: {total}₽",
         reply_markup=kb(("💸 Выплачено", f"adm:pay:{uid}:{ring}:{last}"),
                         ("⬅️ К списку", "adm:due")))
