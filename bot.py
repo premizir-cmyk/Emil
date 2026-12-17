@@ -216,7 +216,11 @@ async def ring(c: CallbackQuery):
 async def country(c: CallbackQuery):
     enter(c)
     if has_app(c.from_user.id):
-        return await say(c, "⚠️ Вы уже участвовали или заявка на проверке.", MAIN)
+        return await say(c, "⚠️ Вы уже участвовали или ваша заявка на проверке. "
+                         "Повторно пройти акцию нельзя.\n\nНо можно пригласить друзей: "
+                         f"за каждого одобренного друга {REF_BONUS}₽. Друг проходит акцию сам, "
+                         "со своего телефона и своей картой.",
+                         kb(("🔗 Получить мою ссылку", "agree"), ("⬅️ Назад", "menu")))
     link = active_link()
     if link is None:
         return await say(c, "Места по акции закончились.", MAIN)
@@ -238,7 +242,9 @@ async def done(c: CallbackQuery):
     enter(c, "proof")
     text = ("📸 <b>Отправьте одним сообщением:</b>\n"
             "• Скриншот страницы подписки\nhttps://plus.yandex.ru/my?from=\n"
-            "• В подписи к скриншоту — номер карты и ФИО\n\n"
+            "• В подписи к скриншоту — номер вашей карты и ФИО её владельца\n\n"
+            "❗ ФИО пишите именно владельца карты. Участвовать можно один раз: "
+            "каждый участник — отдельный человек со своей картой и своим телефоном.\n\n"
             f"<i>Пример подписи:</i>\n<code>{EXAMPLE}</code>\n\n"
             "<blockquote>Эти данные нужны, чтобы проверить, участвовали ли вы раньше "
             "(1 человек — только один раз), и для выплат. "
@@ -291,7 +297,7 @@ async def agree(c: CallbackQuery, bot: Bot):
 @user_router.callback_query(F.data == "req")
 async def req(c: CallbackQuery):
     enter(c, "req")
-    await say(c, f"Отправьте номер карты и ФИО:\n{EXAMPLE}\n\n{SAFE}",
+    await say(c, f"Отправьте номер своей карты и ФИО её владельца:\n{EXAMPLE}\n\n{SAFE}",
               kb(("⬅️ Назад", "menu")))
 
 
@@ -318,6 +324,16 @@ def name(u, uid):
     return f"@{u['username']}" if u["username"] else f"ID {uid}"
 
 
+@admin_router.message(Command("reset"))
+async def reset_test(m: Message):
+    """Только для тестов: владелец стирает СВОИ заявки и проходит путь заново."""
+    uid = m.from_user.id
+    run("DELETE FROM rewards WHERE referred=?", uid)
+    run("DELETE FROM apps WHERE user_id=?", uid)
+    run("UPDATE users SET step=NULL, link=NULL, card=NULL, fio=NULL WHERE id=?", uid)
+    await m.answer("Ваши тестовые данные удалены. Нажмите /start.")
+
+
 @admin_router.message(Command("admin"))
 async def panel(m: Message):
     await m.answer("Админ-панель", reply_markup=MENU)
@@ -329,8 +345,8 @@ async def show_next(bot: Bot, admin_id: int):
         return await bot.send_message(admin_id, "Очередь пуста.", reply_markup=MENU)
     await bot.send_photo(
         admin_id, a["photo"],
-        caption=f"Заявка #{a['id']}\n{name(a, a['user_id'])} (ID {a['user_id']})\n"
-                f"Страна: {a['country']}\nПромокод №{a['link'] + 1}\n"
+        caption=f"Заявка #{a['id']}\n{name(a, a['user_id'])}\n"
+                f"Промокод №{a['link'] + 1}\n"
                 f"Карта: {a['card']}\nФИО: {a['fio']}\nПригласил: {a['ref'] or '—'}",
         reply_markup=kb(("✅ Принять", f"adm:ok:{a['id']}"),
                         ("❌ Отклонить", f"adm:no:{a['id']}")))
