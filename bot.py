@@ -338,23 +338,60 @@ async def show_next(bot: Bot, admin_id: int):
 
 @admin_router.callback_query(F.data == "adm:queue")
 async def queue(c: CallbackQuery, bot: Bot):
+    rejecting.pop(c.from_user.id, None)
     await c.answer()
     await show_next(bot, c.from_user.id)
+
+
+rejecting = {}  # id админа -> номер заявки, по которой он пишет причину
+
+
+async def finish(bot: Bot, admin_id: int, app_id: int, ok: bool, reason: str = ""):
+    result = decide(app_id, ok)
+    if not result:
+        await bot.send_message(admin_id, "Эта заявка уже обработана.")
+    else:
+        uid, ref = result
+        if ok:
+            text = "🎉 Заявка одобрена! Админ отправит вам кольцо."
+        else:
+            text = "❌ Заявка отклонена."
+            if reason:
+                text += f"\nПричина: {reason}"
+            text += "\n\nИсправьте и попробуйте снова: /start"
+        await safe_send(bot, uid, text)
+        if ref:
+            await safe_send(bot, ref, f"💰 Друг выполнил задание: +{REF_BONUS}₽")
+    await show_next(bot, admin_id)
 
 
 @admin_router.callback_query(F.data.startswith(("adm:ok:", "adm:no:")))
 async def moderate(c: CallbackQuery, bot: Bot):
     _, action, app_id = c.data.split(":")
-    result = decide(int(app_id), action == "ok")
-    await c.answer("Готово" if result else "Уже обработана")
+    await c.answer()
+    if action == "no":
+        rejecting[c.from_user.id] = int(app_id)
+        return await c.message.answer(
+            f"Напишите причину отказа по заявке #{app_id}:",
+            reply_markup=kb(("Без причины", f"adm:skip:{app_id}"), ("Отмена", "adm:queue")))
+    rejecting.pop(c.from_user.id, None)
     await c.message.edit_reply_markup(reply_markup=None)
-    if result:
-        uid, ref = result
-        await safe_send(bot, uid, "🎉 Заявка одобрена! Админ отправит вам кольцо."
-                        if action == "ok" else "❌ Заявка отклонена. Попробуйте снова: /start")
-        if ref:
-            await safe_send(bot, ref, f"💰 Друг выполнил задание: +{REF_BONUS}₽")
-    await show_next(bot, c.from_user.id)
+    await finish(bot, c.from_user.id, int(app_id), True)
+
+
+@admin_router.callback_query(F.data.startswith("adm:skip:"))
+async def skip_reason(c: CallbackQuery, bot: Bot):
+    rejecting.pop(c.from_user.id, None)
+    await c.answer()
+    await c.message.edit_reply_markup(reply_markup=None)
+    await finish(bot, c.from_user.id, int(c.data.split(":")[2]), False)
+
+
+@admin_router.message(F.text, ~F.text.startswith("/"),
+                      F.from_user.id.func(lambda uid: uid in rejecting))
+async def reason_text(m: Message, bot: Bot):
+    app_id = rejecting.pop(m.from_user.id)
+    await finish(bot, m.from_user.id, app_id, False, m.text[:1000])
 
 
 @admin_router.callback_query(F.data == "adm:due")
