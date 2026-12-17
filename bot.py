@@ -1,24 +1,25 @@
 """
-pip install aiogram aiosqlite
-Запуск: задайте переменные BOT_TOKEN и ADMIN_ID, затем python bot.py
+Установка: pip install "aiogram>=3,<4"
+Токен: переменная BOT_TOKEN. Запуск: python bot.py
 """
 import asyncio
 import os
 import re
+import sqlite3
 
-import aiosqlite
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart, CommandObject
+from aiogram import Bot, Dispatcher, Router, F
+from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.types import (Message, CallbackQuery, FSInputFile, BotCommand,
                            InlineKeyboardMarkup, InlineKeyboardButton)
 
-TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "5765504991"))  # кто принимает заявки
 
-CHANNEL = "https://t.me/ВАШ_КАНАЛ"
-REVIEWS = "https://t.me/ВАШИ_ОТЗЫВЫ"
-LIMIT = 10          # одобренных заявок на один промокод
-REF_BONUS = 100     # рублей за друга
+# ===== НАСТРОЙКИ =====
+TOKEN = os.getenv("BOT_TOKEN", "")
+ADMIN_IDS = {5785756965, 7605961809}  # владельцы; второй добавлен для теста
+DB_PATH = os.getenv("DB_PATH", "data.db")
+REF_BONUS = 100      # ₽ за одного одобренного друга
+LIMIT = 10           # одобренных заявок на один промокод
+REVIEWS = ""         # ссылка на отзывы; пустая строка скрывает её
 BASE = ("https://plus.yandex.ru/action/gift/45_perf?utm_source=DI&utm_medium=paid_performance"
         "&utm_content=goal-PL&utm_campaign=MSCAMP-1259")
 LINKS = [
@@ -26,210 +27,378 @@ LINKS = [
     BASE + "&promocode=D49ZWMYB4P&erid=MvGzQC9JbZnS6fV7CY5HqbAb&clid=15559667",
 ]
 
-bot = Bot(TOKEN)
-dp = Dispatcher()
-db: aiosqlite.Connection
+
+# ===== БАЗА =====
+con = sqlite3.connect(DB_PATH)
+con.row_factory = sqlite3.Row
+con.executescript("""
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY, username TEXT, ref INTEGER, step TEXT,
+  link INTEGER, country TEXT, card TEXT, fio TEXT);
+CREATE TABLE IF NOT EXISTS apps(
+  id INTEGER PRIMARY KEY, user_id INTEGER, link INTEGER, country TEXT, card TEXT,
+  fio TEXT, photo TEXT, status TEXT DEFAULT 'wait', paid INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS rewards(
+  id INTEGER PRIMARY KEY, referrer INTEGER, referred INTEGER UNIQUE,
+  amount INTEGER, paid INTEGER DEFAULT 0);
+""")
 
 
+def q(sql, *args):
+    return con.execute(sql, args).fetchall()
+
+
+def one(sql, *args):
+    return con.execute(sql, args).fetchone()
+
+
+def run(sql, *args):
+    with con:
+        return con.execute(sql, args)
+
+
+def user(uid):
+    return one("SELECT * FROM users WHERE id=?", uid)
+
+
+def touch(uid, username, ref=None):
+    """Реферер закрепляется только при первом входе и только если он есть в боте."""
+    if user(uid):
+        run("UPDATE users SET username=?, step=NULL WHERE id=?", username, uid)
+        return
+    if ref == uid or not (ref and user(ref)):
+        ref = None
+    run("INSERT INTO users(id, username, ref) VALUES(?,?,?)", uid, username, ref)
+
+
+def has_app(uid):
+    return bool(one("SELECT 1 FROM apps WHERE user_id=? AND status!='no'", uid))
+
+
+def active_link():
+    for i in range(len(LINKS)):
+        if one("SELECT COUNT(*) FROM apps WHERE link=? AND status='ok'", i)[0] < LIMIT:
+            return i
+    return None
+
+
+def submit(uid, card, fio, photo):
+    u = user(uid)
+    if one("SELECT 1 FROM apps WHERE status!='no' AND (user_id=? OR card=? OR fio=?)",
+           uid, card, fio):
+        return None
+    app_id = run("INSERT INTO apps(user_id, link, country, card, fio, photo) "
+                 "VALUES(?,?,?,?,?,?)", uid, u["link"], u["country"], card, fio, photo).lastrowid
+    run("UPDATE users SET card=?, fio=?, step=NULL WHERE id=?", card, fio, uid)
+    return app_id
+
+
+def next_pending():
+    return one("SELECT a.*, u.username, u.ref FROM apps a JOIN users u ON u.id=a.user_id "
+               "WHERE status='wait' ORDER BY a.id LIMIT 1")
+
+
+def decide(app_id, ok):
+    """Возвращает (user_id, реферер с начислением или None); None, если уже обработана."""
+    with con:
+        app = one("SELECT * FROM apps WHERE id=? AND status='wait'", app_id)
+        if not app:
+            return None
+        con.execute("UPDATE apps SET status=? WHERE id=?", ("ok" if ok else "no", app_id))
+        ref = user(app["user_id"])["ref"]
+        rewarded = None
+        # не платим, если «друг» указал карту самого пригласившего
+        if ok and ref and user(ref)["card"] != app["card"]:
+            cur = con.execute("INSERT OR IGNORE INTO rewards(referrer, referred, amount) "
+                              "VALUES(?,?,?)", (ref, app["user_id"], REF_BONUS))
+            rewarded = ref if cur.rowcount else None
+    return app["user_id"], rewarded
+
+
+def stats(uid):
+    r = one("SELECT COUNT(*) n, COALESCE(SUM(amount),0) total, "
+            "COALESCE(SUM(amount*(1-paid)),0) due FROM rewards WHERE referrer=?", uid)
+    return r["n"], r["total"], r["due"]
+
+
+def due_users():
+    """Кому что-то должны: кольцо или реферальные деньги."""
+    return q("SELECT * FROM users WHERE id IN ("
+             "SELECT user_id FROM apps WHERE status='ok' AND paid=0 "
+             "UNION SELECT referrer FROM rewards WHERE paid=0) ORDER BY id LIMIT 50")
+
+
+def due_info(uid):
+    ring = one("SELECT id FROM apps WHERE user_id=? AND status='ok' AND paid=0", uid)
+    r = one("SELECT COALESCE(MAX(id),0) last, COALESCE(SUM(amount),0) money "
+            "FROM rewards WHERE referrer=? AND paid=0", uid)
+    return (ring["id"] if ring else 0), r["last"], r["money"]
+
+
+def pay(uid, app_id, last_reward):
+    """Закрывает только то, что админ видел в карточке."""
+    with con:
+        a = con.execute("UPDATE apps SET paid=1 WHERE id=? AND user_id=? AND paid=0",
+                        (app_id, uid)).rowcount
+        b = con.execute("UPDATE rewards SET paid=1 WHERE referrer=? AND id<=? AND paid=0",
+                        (uid, last_reward)).rowcount
+    return a + b > 0
+
+
+# ===== ОБЩЕЕ =====
 def kb(*rows):
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=t, callback_data=d)] for t, d in rows])
 
 
-MAIN = kb(("💍 Кольцо за 100 звёзд", "ring"), ("💰 Заработок за друзей", "earn"))
+def parse_requisites(text):
+    """'номер карты + ФИО' -> (card, fio) или None."""
+    m = re.match(r"\s*((?:\d[ -]?){16,19})\s+(\D{5,100})$", text or "")
+    if not m:
+        return None
+    card = re.sub(r"\D", "", m[1])
+    total = sum(int(d) if i % 2 == 0 else sum(divmod(int(d) * 2, 10))
+                for i, d in enumerate(card[::-1]))  # проверка Луна
+    return (card, " ".join(m[2].split()).upper()) if total % 10 == 0 else None
 
 
-async def one(sql, *args):
-    async with db.execute(sql, args) as cur:
-        return await cur.fetchone()
-
-
-async def run(sql, *args):
-    cur = await db.execute(sql, args)
-    await db.commit()
-    return cur
-
-
-async def current_link():
-    """Первый промокод, по которому ещё нет LIMIT одобренных заявок."""
-    for i in range(len(LINKS)):
-        (done,) = await one("SELECT COUNT(*) FROM apps WHERE link=? AND status='ok'", i)
-        if done < LIMIT:
-            return i
-    return None
-
-
-async def send_step(msg: Message, photo: str, text: str, markup=None):
-    if os.path.exists(photo):
-        await msg.answer_photo(FSInputFile(photo))
-    await msg.answer(text, reply_markup=markup)
-
-
-@dp.message(CommandStart())
-async def start(m: Message, command: CommandObject):
-    ref = None
-    if command.args and command.args.isdigit() and int(command.args) != m.from_user.id:
-        ref = int(command.args)
-    # пригласивший засчитывается только новому пользователю
-    await run("INSERT OR IGNORE INTO users(id, ref) VALUES(?,?)", m.from_user.id, ref)
-    await run("UPDATE users SET step=NULL WHERE id=?", m.from_user.id)
-    await m.answer(
-        "👋 Добро пожаловать в бот для заработка и получения подарков!\n\n"
-        f"Наш канал с выплатами: {CHANNEL}\nНаши отзывы: {REVIEWS}\n\nЧто хотите получить?",
-        reply_markup=MAIN)
-
-
-@dp.callback_query(F.data == "menu")
-async def menu(c: CallbackQuery):
-    await run("UPDATE users SET step=NULL WHERE id=?", c.from_user.id)
-    await c.message.answer("Что хотите получить?", reply_markup=MAIN)
-    await c.answer()
-
-
-@dp.callback_query(F.data == "ring")
-async def ring(c: CallbackQuery):
-    await run("UPDATE users SET step=NULL WHERE id=?", c.from_user.id)
-    await c.message.answer("Выберите свою страну:", reply_markup=kb(
-        ("🇷🇺 Россия", "c:Россия"), ("🇧🇾 Беларусь", "c:Беларусь"), ("⬅️ Назад", "menu")))
-    await c.answer()
-
-
-@dp.callback_query(F.data.startswith("c:"))
-async def country(c: CallbackQuery):
-    await c.answer()
-    uid = c.from_user.id
-    if await one("SELECT 1 FROM apps WHERE user_id=? AND status!='no'", uid):
-        return await c.message.answer("⚠️ Вы уже участвовали или заявка на проверке.")
-    link = await current_link()
-    if link is None:
-        return await c.message.answer("Места по акции закончились. Следите за каналом!")
-    await run("UPDATE users SET link=?, country=?, step=NULL WHERE id=?", link, c.data[2:], uid)
-    await send_step(c.message, "skrin1.jpg",
-        "💍 Получите 45 дней Яндекс Плюса и подарок в профиль Telegram.\n\n"
-        f"1. Перейдите по ссылке:\n{LINKS[link]}\n\n"
-        "2. Активируйте промокод\n"
-        "3. Заберите 45 дней бесплатного доступа к Яндекс Плюс\n"
-        "4. Переходите к следующему шагу для получения кольца.\n\n"
-        "❗ После бесплатного периода подписка может стать платной. "
-        "Проверьте условия и отключите продление, если оно не нужно.",
-        kb(("✅ Я активировал(а)", "done"), ("⬅️ Назад", "ring")))
-
-
-@dp.callback_query(F.data == "done")
-async def done(c: CallbackQuery):
-    await run("UPDATE users SET step='proof' WHERE id=?", c.from_user.id)
-    await send_step(c.message, "skrin2.jpg",
-        "📸 Отправьте одним сообщением:\n"
-        "• Скриншот страницы https://plus.yandex.ru/my\n"
-        "• В подписи — номер карты и ФИО\n\n"
-        "Пример подписи:\n2200 1234 5678 4788\nИванов Иван Иванович\n\n"
-        "Данные нужны, чтобы проверить участие (1 человек — 1 раз) и переводить выплаты. "
-        "Срок действия, CVV и коды из СМС мы НЕ спрашиваем — никому их не сообщайте.",
-        kb(("⬅️ Назад", "ring")))
-    await c.answer()
-
-
-def luhn(num: str) -> bool:
-    digits = [int(d) for d in num[::-1]]
-    return sum(d if i % 2 == 0 else sum(divmod(d * 2, 10))
-               for i, d in enumerate(digits)) % 10 == 0
-
-
-@dp.message(F.photo)
-async def proof(m: Message):
-    uid = m.from_user.id
-    user = await one("SELECT step, link, country FROM users WHERE id=?", uid)
-    if not user or user[0] != "proof":
-        return
-    match = re.match(r"\s*((?:\d[ -]?){16,19})\s+(\D{5,100})$", m.caption or "")
-    card = re.sub(r"\D", "", match[1]) if match else ""
-    if not match or not luhn(card):
-        return await m.answer("Проверьте подпись: номер карты, затем ФИО. Отправьте фото ещё раз.")
-    fio = " ".join(match[2].split()).upper()
-
-    # чужие данные пользователю не показываем
-    if await one("SELECT 1 FROM apps WHERE status!='no' AND (user_id=? OR card=? OR fio=?)",
-                 uid, card, fio):
-        return await m.answer("⚠️ Отказ: данные уже есть в базе!")
-
-    cur = await run("INSERT INTO apps(user_id, card, fio, link) VALUES(?,?,?,?)",
-                    uid, card, fio, user[1])
-    await run("UPDATE users SET step=NULL WHERE id=?", uid)
-    await bot.send_photo(
-        ADMIN_ID, m.photo[-1].file_id,
-        caption=f"Заявка #{cur.lastrowid}\nID: {uid} @{m.from_user.username}\n"
-                f"Страна: {user[2]}\nПромокод №{user[1] + 1}\nКарта: {card}\nФИО: {fio}",
-        reply_markup=kb(("✅ Принять", f"a:ok:{cur.lastrowid}"),
-                        ("❌ Отклонить", f"a:no:{cur.lastrowid}")))
-    await m.answer("✅ Отправлено на проверку админу.")
-
-
-@dp.callback_query(F.data.startswith("a:"))
-async def moderate(c: CallbackQuery):
-    if c.from_user.id != ADMIN_ID:
-        return await c.answer()
-    _, status, app_id = c.data.split(":")
-    cur = await run("UPDATE apps SET status=? WHERE id=? AND status='wait'", status, int(app_id))
-    if not cur.rowcount:
-        return await c.answer("Уже обработано")
-    (uid,) = await one("SELECT user_id FROM apps WHERE id=?", int(app_id))
-    if status == "ok":
-        await bot.send_message(uid, "🎉 Заявка одобрена! Админ отправит вам кольцо.")
-        (ref,) = await one("SELECT ref FROM users WHERE id=?", uid)
-        if ref and await one("SELECT 1 FROM users WHERE id=?", ref):
-            await run("UPDATE users SET balance=balance+? WHERE id=?", REF_BONUS, ref)
-            await bot.send_message(ref, f"💰 Друг выполнил задание: +{REF_BONUS}₽")
-            (bal, ) = await one("SELECT balance FROM users WHERE id=?", ref)
-            last = await one("SELECT card, fio FROM apps WHERE user_id=? AND status='ok'", ref)
-            await bot.send_message(ADMIN_ID, f"К выплате {ref}: всего начислено {bal}₽\n"
-                                   + (f"{last[0]} {last[1]}" if last else "реквизитов пока нет"))
-    else:
-        await bot.send_message(uid, "❌ Заявка отклонена. Попробуйте отправить заново: /start")
-    await c.message.edit_reply_markup(reply_markup=None)
-    await c.answer("Готово")
-
-
-@dp.callback_query(F.data == "earn")
-async def earn(c: CallbackQuery):
-    await c.message.answer(
-        "❄️ Новогодняя акция! ❄️\n\n"
-        f"Приглашайте друзей и получайте по {REF_BONUS}₽ за каждого ☺️\n\n"
-        "1. Можете сначала сами выполнить задание: 45 дней Яндекс Плюса и кольцо.\n"
-        "2. Возьмите свою ссылку и пригласите друзей.\n"
-        f"3. За каждую одобренную активацию — {REF_BONUS}₽. "
-        "Для выплаты на карту нужно самому пройти задание.\n\n"
-        f"Выплаты: {CHANNEL}\nОтзывы: {REVIEWS}\n\nВсем хорошего заработка! ❄️",
-        reply_markup=kb(("✅ Согласен с условиями", "agree"), ("⬅️ Назад", "menu")))
-    await c.answer()
-
-
-@dp.callback_query(F.data == "agree")
-async def agree(c: CallbackQuery):
-    me = await bot.get_me()
-    row = await one("SELECT balance FROM users WHERE id=?", c.from_user.id)
-    await c.message.answer(
-        f"Ваша ссылка:\nhttps://t.me/{me.username}?start={c.from_user.id}\n\n"
-        f"Начислено: {row[0] if row else 0}₽",
-        reply_markup=kb(("⬅️ Назад", "menu")))
-    await c.answer()
-
-
-async def main():
-    global db
-    db = await aiosqlite.connect("bot.db")
-    await db.executescript("""
-        CREATE TABLE IF NOT EXISTS users(
-            id INTEGER PRIMARY KEY, ref INTEGER, step TEXT,
-            link INTEGER, country TEXT, balance INTEGER DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS apps(
-            id INTEGER PRIMARY KEY, user_id INTEGER, card TEXT, fio TEXT,
-            link INTEGER, status TEXT DEFAULT 'wait');
-    """)
-    await bot.set_my_commands([BotCommand(command="start", description="Запустить бота")])
+async def safe_send(bot, chat_id, text, **kw):
     try:
-        await dp.start_polling(bot)
-    finally:
-        await db.close()
+        await bot.send_message(chat_id, text, **kw)
+    except Exception as e:  # пользователь мог заблокировать бота
+        print("Не доставлено", chat_id, e)
+
+
+# ===== ПОЛЬЗОВАТЕЛЬ =====
+user_router = Router()
+user_router.message.filter(F.chat.type == "private")
+MAIN = kb(("💍 Кольцо за 100 звёзд", "ring"), ("💰 Заработок за друзей", "earn"))
+EXAMPLE = "2200 1234 5678 4788\nИванов Иван Иванович"
+SAFE = "Срок действия, CVV и коды из СМС мы НЕ спрашиваем."
+
+
+def enter(c: CallbackQuery, step=None):
+    touch(c.from_user.id, c.from_user.username)
+    run("UPDATE users SET step=? WHERE id=?", step, c.from_user.id)
+
+
+async def say(c: CallbackQuery, text, markup=None, photo=None):
+    if photo and os.path.exists(photo):
+        await c.message.answer_photo(FSInputFile(photo))
+    await c.message.answer(text, reply_markup=markup)
+    await c.answer()
+
+
+@user_router.message(CommandStart())
+async def start(m: Message, command: CommandObject):
+    arg = command.args or ""
+    touch(m.from_user.id, m.from_user.username, int(arg) if arg.isdecimal() else None)
+    text = "👋 Добро пожаловать в бот для заработка и получения подарков!\n\n"
+    if REVIEWS:
+        text += f"Наши отзывы: {REVIEWS}\n\n"
+    await m.answer(text + "Что хотите получить?", reply_markup=MAIN)
+
+
+@user_router.callback_query(F.data == "menu")
+async def menu(c: CallbackQuery):
+    enter(c)
+    await say(c, "Что хотите получить?", MAIN)
+
+
+@user_router.callback_query(F.data == "ring")
+async def ring(c: CallbackQuery):
+    enter(c)
+    await say(c, "Выберите свою страну:", kb(
+        ("🇷🇺 Россия", "c:Россия"), ("🇧🇾 Беларусь", "c:Беларусь"), ("⬅️ Назад", "menu")))
+
+
+@user_router.callback_query(F.data.startswith("c:"))
+async def country(c: CallbackQuery):
+    enter(c)
+    if has_app(c.from_user.id):
+        return await say(c, "⚠️ Вы уже участвовали или заявка на проверке.", MAIN)
+    link = active_link()
+    if link is None:
+        return await say(c, "Места по акции закончились.", MAIN)
+    run("UPDATE users SET link=?, country=? WHERE id=?", link, c.data[2:], c.from_user.id)
+    await say(c, "💍 Получите 45 дней Яндекс Плюса и подарок в профиль Telegram.\n\n"
+              f"1. Перейдите по ссылке:\n{LINKS[link]}\n\n"
+              "2. Активируйте промокод\n3. Заберите 45 дней Яндекс Плюса\n"
+              "4. Переходите к следующему шагу для получения кольца.\n\n"
+              "❗ После бесплатного периода подписка может стать платной. "
+              "Отключите продление, если оно не нужно.",
+              kb(("✅ Я активировал(а)", "done"), ("⬅️ Назад", "ring")), "skrin1.jpg")
+
+
+@user_router.callback_query(F.data == "done")
+async def done(c: CallbackQuery):
+    u = user(c.from_user.id)
+    if not u or u["link"] is None:
+        return await say(c, "Сначала выберите страну.", MAIN)
+    enter(c, "proof")
+    text = ("📸 <b>Отправьте одним сообщением:</b>\n"
+            "• Скриншот страницы подписки\nhttps://plus.yandex.ru/my?from=\n"
+            "• В подписи к скриншоту — номер карты и ФИО\n\n"
+            f"<i>Пример подписи:</i>\n<code>{EXAMPLE}</code>\n\n"
+            "<blockquote>Эти данные нужны, чтобы проверить, участвовали ли вы раньше "
+            "(1 человек — только один раз), и для выплат. "
+            f"{SAFE}</blockquote>")
+    back = kb(("⬅️ Назад", "ring"))
+    if os.path.exists("skrin2.jpg"):  # картинка и текст одним сообщением
+        await c.message.answer_photo(FSInputFile("skrin2.jpg"), caption=text,
+                                     parse_mode="HTML", reply_markup=back)
+    else:
+        await c.message.answer(text, parse_mode="HTML", reply_markup=back)
+    await c.answer()
+
+
+@user_router.message(F.photo)
+async def proof(m: Message, bot: Bot):
+    u = user(m.from_user.id)
+    if not u or u["step"] != "proof":
+        return
+    data = parse_requisites(m.caption)
+    if not data:
+        return await m.answer("Проверьте подпись (номер карты, затем ФИО) и отправьте ещё раз.")
+    app_id = submit(u["id"], *data, m.photo[-1].file_id)
+    if not app_id:
+        return await m.answer("⚠️ Отказ: данные уже есть в базе!")
+    await m.answer("✅ Отправлено на проверку админу.")
+    for admin_id in ADMIN_IDS:
+        await safe_send(bot, admin_id, f"🔔 Новая заявка #{app_id}",
+                        reply_markup=kb(("📥 Открыть очередь", "adm:queue")))
+
+
+@user_router.callback_query(F.data == "earn")
+async def earn(c: CallbackQuery):
+    enter(c)
+    await say(c, f"❄️ Новогодняя акция!\n\nПолучайте {REF_BONUS}₽ за каждого друга, "
+              "чья заявка одобрена.\n\n1. Возьмите свою ссылку.\n2. Пригласите друзей.\n"
+              "3. Укажите реквизиты для выплаты.",
+              kb(("✅ Согласен с условиями", "agree"), ("⬅️ Назад", "menu")))
+
+
+@user_router.callback_query(F.data == "agree")
+async def agree(c: CallbackQuery, bot: Bot):
+    enter(c)
+    me = await bot.get_me()
+    n, total, due = stats(c.from_user.id)
+    await say(c, f"Ваша ссылка:\nhttps://t.me/{me.username}?start={c.from_user.id}\n\n"
+              f"Одобрено друзей: {n}\nНачислено всего: {total}₽\nК выплате: {due}₽",
+              kb(("💳 Реквизиты для выплаты", "req"), ("⬅️ Назад", "menu")))
+
+
+@user_router.callback_query(F.data == "req")
+async def req(c: CallbackQuery):
+    enter(c, "req")
+    await say(c, f"Отправьте номер карты и ФИО:\n{EXAMPLE}\n\n{SAFE}",
+              kb(("⬅️ Назад", "menu")))
+
+
+@user_router.message(F.text)
+async def requisites(m: Message):
+    u = user(m.from_user.id)
+    if not u or u["step"] != "req":
+        return await m.answer("Выберите действие:", reply_markup=MAIN)
+    data = parse_requisites(m.text)
+    if not data:
+        return await m.answer("Не получилось прочитать. Сначала номер карты, затем ФИО.")
+    run("UPDATE users SET card=?, fio=?, step=NULL WHERE id=?", *data, u["id"])
+    await m.answer("✅ Реквизиты сохранены.", reply_markup=MAIN)
+
+
+# ===== АДМИН =====
+admin_router = Router()
+admin_router.message.filter(F.from_user.id.in_(ADMIN_IDS), F.chat.type == "private")
+admin_router.callback_query.filter(F.from_user.id.in_(ADMIN_IDS))
+MENU = kb(("📥 Заявки на проверку", "adm:queue"), ("✅ Одобренные", "adm:due"))
+
+
+def name(u, uid):
+    return f"@{u['username']}" if u["username"] else f"ID {uid}"
+
+
+@admin_router.message(Command("admin"))
+async def panel(m: Message):
+    await m.answer("Админ-панель", reply_markup=MENU)
+
+
+async def show_next(bot: Bot, admin_id: int):
+    a = next_pending()
+    if not a:
+        return await bot.send_message(admin_id, "Очередь пуста.", reply_markup=MENU)
+    await bot.send_photo(
+        admin_id, a["photo"],
+        caption=f"Заявка #{a['id']}\n{name(a, a['user_id'])} (ID {a['user_id']})\n"
+                f"Страна: {a['country']}\nПромокод №{a['link'] + 1}\n"
+                f"Карта: {a['card']}\nФИО: {a['fio']}\nПригласил: {a['ref'] or '—'}",
+        reply_markup=kb(("✅ Принять", f"adm:ok:{a['id']}"),
+                        ("❌ Отклонить", f"adm:no:{a['id']}")))
+
+
+@admin_router.callback_query(F.data == "adm:queue")
+async def queue(c: CallbackQuery, bot: Bot):
+    await c.answer()
+    await show_next(bot, c.from_user.id)
+
+
+@admin_router.callback_query(F.data.startswith(("adm:ok:", "adm:no:")))
+async def moderate(c: CallbackQuery, bot: Bot):
+    _, action, app_id = c.data.split(":")
+    result = decide(int(app_id), action == "ok")
+    await c.answer("Готово" if result else "Уже обработана")
+    await c.message.edit_reply_markup(reply_markup=None)
+    if result:
+        uid, ref = result
+        await safe_send(bot, uid, "🎉 Заявка одобрена! Админ отправит вам кольцо."
+                        if action == "ok" else "❌ Заявка отклонена. Попробуйте снова: /start")
+        if ref:
+            await safe_send(bot, ref, f"💰 Друг выполнил задание: +{REF_BONUS}₽")
+    await show_next(bot, c.from_user.id)
+
+
+@admin_router.callback_query(F.data == "adm:due")
+async def due(c: CallbackQuery):
+    users = due_users()
+    rows = [(name(u, u["id"]), f"adm:user:{u['id']}") for u in users]
+    await c.message.answer("Одобренные:" if rows else "Список пуст.",
+                           reply_markup=kb(*rows) if rows else MENU)
+    await c.answer()
+
+
+@admin_router.callback_query(F.data.startswith("adm:user:"))
+async def card(c: CallbackQuery):
+    uid = int(c.data.split(":")[2])
+    u = user(uid)
+    ring, last, money = due_info(uid)
+    n, total, _ = stats(uid)
+    await c.message.answer(
+        f"{name(u, uid)}\nСвязь: tg://user?id={uid}\n"
+        f"Карта: {u['card'] or 'не указана'}\nФИО: {u['fio'] or '—'}\n\n"
+        f"Кольцо: {'нужно отправить' if ring else '—'}\nК выплате: {money}₽\n"
+        f"Друзей одобрено: {n}, начислено всего: {total}₽",
+        reply_markup=kb(("💸 Выплачено", f"adm:pay:{uid}:{ring}:{last}"),
+                        ("⬅️ К списку", "adm:due")))
+    await c.answer()
+
+
+@admin_router.callback_query(F.data.startswith("adm:pay:"))
+async def paid(c: CallbackQuery, bot: Bot):
+    uid, ring, last = map(int, c.data.split(":")[2:])
+    ok = pay(uid, ring, last)
+    await c.answer("Перенесено в архив" if ok else "Уже отмечено")
+    await c.message.edit_reply_markup(reply_markup=kb(("⬅️ К списку", "adm:due")))
+    if ok:
+        await safe_send(bot, uid, "✅ Админ отметил вашу выплату.")
+
+
+# ===== ЗАПУСК =====
+async def main():
+    bot = Bot(TOKEN)
+    dp = Dispatcher()
+    dp.include_routers(admin_router, user_router)
+    await bot.set_my_commands([BotCommand(command="start", description="Запустить бота")])
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
