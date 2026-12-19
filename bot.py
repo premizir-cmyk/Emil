@@ -5,6 +5,7 @@
 import asyncio
 import os
 import re
+import shutil
 import sqlite3
 
 from aiogram import Bot, Dispatcher, Router, F
@@ -16,7 +17,18 @@ from aiogram.types import (Message, CallbackQuery, FSInputFile, BotCommand,
 # ===== НАСТРОЙКИ =====
 TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = {5785756965, 7605961809}  # владельцы; второй добавлен для теста
-DB_PATH = os.getenv("DB_PATH", "data.db")
+# Где лежит база: 1) переменная DB_PATH; 2) папка data рядом с bot.py (постоянное
+# хранилище на хостинге); 3) рядом с bot.py.
+_dir = os.path.dirname(os.path.abspath(__file__))
+if os.getenv("DB_PATH"):
+    DB_PATH = os.getenv("DB_PATH")
+elif os.path.isdir(os.path.join(_dir, "data")):
+    DB_PATH = os.path.join(_dir, "data", "data.db")
+    if os.path.exists(os.path.join(_dir, "data.db")) and not os.path.exists(DB_PATH):
+        shutil.copy2(os.path.join(_dir, "data.db"), DB_PATH)  # переносим старую базу
+else:
+    DB_PATH = os.path.join(_dir, "data.db")
+os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 REF_BONUS = 100      # ₽ за одного одобренного друга
 LIMITS = [20, 20, 7]  # одобренных заявок на 1-й, 2-й и 3-й промокод (меняйте здесь)
 REVIEWS = ""         # ссылка на отзывы; пустая строка скрывает её
@@ -30,9 +42,7 @@ LINKS = [
 
 
 # ===== БАЗА =====
-con = sqlite3.connect(DB_PATH)
-con.row_factory = sqlite3.Row
-con.executescript("""
+SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY, username TEXT, ref INTEGER, step TEXT,
   link INTEGER, country TEXT, card TEXT, fio TEXT);
@@ -42,7 +52,17 @@ CREATE TABLE IF NOT EXISTS apps(
 CREATE TABLE IF NOT EXISTS rewards(
   id INTEGER PRIMARY KEY, referrer INTEGER, referred INTEGER UNIQUE,
   amount INTEGER, paid INTEGER DEFAULT 0);
-""")
+"""
+
+
+def connect():
+    global con
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    con.executescript(SCHEMA)
+
+
+connect()
 
 
 def q(sql, *args):
@@ -326,6 +346,44 @@ def name(u, uid):
     return f"@{u['username']}" if u["username"] else f"ID {uid}"
 
 
+@admin_router.message(Command("backup"))
+async def backup(m: Message):
+    """Присылает копию базы файлом. Храните её: хостинг может стереть data.db."""
+    path = "backup.db"
+    dst = sqlite3.connect(path)
+    con.backup(dst)
+    dst.close()
+    await m.answer_document(FSInputFile(path, filename="data.db"),
+                            caption="Копия базы. Чтобы восстановить, отправьте этот файл боту.")
+    os.remove(path)
+
+
+def valid_db(path):
+    try:
+        c = sqlite3.connect(path)
+        c.execute("SELECT COUNT(*) FROM users").fetchone()
+        c.execute("SELECT COUNT(*) FROM apps").fetchone()
+        c.execute("SELECT COUNT(*) FROM rewards").fetchone()
+        c.close()
+        return True
+    except Exception:
+        return False
+
+
+@admin_router.message(F.document.file_name.endswith(".db"))
+async def restore(m: Message, bot: Bot):
+    """Владелец присылает файл копии: база заменяется ею."""
+    tmp = DB_PATH + ".restore"
+    await bot.download(m.document, destination=tmp)
+    if not valid_db(tmp):
+        os.remove(tmp)
+        return await m.answer("❌ Это не файл базы этого бота, не восстановил.")
+    con.close()
+    os.replace(tmp, DB_PATH)
+    connect()
+    await m.answer(f"✅ База восстановлена. Зашли в бота: {one('SELECT COUNT(*) FROM users')[0]}.")
+
+
 @admin_router.message(Command("reset"))
 async def reset_test(m: Message):
     """Только для тестов: владелец стирает СВОИ заявки и проходит путь заново."""
@@ -471,6 +529,7 @@ async def paid(c: CallbackQuery, bot: Bot):
 
 # ===== ЗАПУСК =====
 async def main():
+    print("База данных:", DB_PATH)
     bot = Bot(TOKEN)
     dp = Dispatcher()
     dp.include_routers(admin_router, user_router)
