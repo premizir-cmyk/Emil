@@ -18,7 +18,7 @@ TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = {5785756965, 7605961809}  # владельцы; второй добавлен для теста
 DB_PATH = os.getenv("DB_PATH", "data.db")
 REF_BONUS = 100      # ₽ за одного одобренного друга
-LIMITS = [10, 10, 7]  # одобренных заявок на 1-й, 2-й и 3-й промокод
+LIMITS = [20, 20, 7]  # одобренных заявок на 1-й, 2-й и 3-й промокод (меняйте здесь)
 REVIEWS = ""         # ссылка на отзывы; пустая строка скрывает её
 BASE = ("https://plus.yandex.ru/action/gift/45_perf?utm_source=DI&utm_medium=paid_performance"
         "&utm_content=goal-PL&utm_campaign=MSCAMP-1259")
@@ -318,7 +318,8 @@ async def requisites(m: Message):
 admin_router = Router()
 admin_router.message.filter(F.from_user.id.in_(ADMIN_IDS), F.chat.type == "private")
 admin_router.callback_query.filter(F.from_user.id.in_(ADMIN_IDS))
-MENU = kb(("📥 Заявки на проверку", "adm:queue"), ("✅ Одобренные", "adm:due"))
+MENU = kb(("📥 Заявки на проверку", "adm:queue"), ("✅ Одобренные", "adm:due"),
+          ("📊 Статистика", "adm:stats"))
 
 
 def name(u, uid):
@@ -409,6 +410,28 @@ async def skip_reason(c: CallbackQuery, bot: Bot):
 async def reason_text(m: Message, bot: Bot):
     app_id = rejecting.pop(m.from_user.id)
     await finish(bot, m.from_user.id, app_id, False, m.text[:1000])
+
+
+def stats_text():
+    n_users = one("SELECT COUNT(*) FROM users")[0]
+    st = {r["status"]: r["n"] for r in q("SELECT status, COUNT(*) n FROM apps GROUP BY status")}
+    rw = one("SELECT COUNT(*) n, COALESCE(SUM(amount),0) total, "
+             "COALESCE(SUM(amount*(1-paid)),0) due FROM rewards")
+    lines = [f"📊 Статистика\n\nЗашли в бота: {n_users}",
+             f"Заявок: на проверке {st.get('wait', 0)}, принято {st.get('ok', 0)}, "
+             f"отклонено {st.get('no', 0)}", "", "Промокоды (принято / лимит):"]
+    for i in range(len(LINKS)):
+        done = one("SELECT COUNT(*) FROM apps WHERE link=? AND status='ok'", i)[0]
+        lines.append(f"№{i + 1}: {done} / {LIMITS[i]}")
+    lines += ["", f"Приглашённых и принятых: {rw['n']}",
+              f"Начислено рефералам: {rw['total']}₽, к выплате: {rw['due']}₽"]
+    return "\n".join(lines)
+
+
+@admin_router.callback_query(F.data == "adm:stats")
+async def stats_view(c: CallbackQuery):
+    await c.message.answer(stats_text(), reply_markup=MENU)
+    await c.answer()
 
 
 @admin_router.callback_query(F.data == "adm:due")
