@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.filters import Command, CommandStart
@@ -35,14 +36,14 @@ MANAGER_RATE = 100   # ₽ менеджеру за одну одобренную
 CRYPTO_BONUS = 100   # ₽ награда «в CryptoBot» (платите вручную)
 WITHDRAW_MIN = 500   # минимальная сумма вывода на карту
 REWARDS = {"ring": "🚀 Ракета", "crypto": f"💰 {CRYPTO_BONUS}₽ CryptoBot"}
-LIMITS = [20, 20, 7]  # одобренных заявок на 1-й, 2-й и 3-й промокод (общий лимит на всех)
+LIMITS = [20, 20]    # одобренных заявок в сутки на 1-й и 2-й промокод (общий лимит на всех)
+TZ = timezone(timedelta(hours=3))  # лимиты сбрасываются в 00:00 по Москве
 REVIEWS = ""         # ссылка на отзывы; пустая строка скрывает её
 BASE = ("https://plus.yandex.ru/action/gift/45_perf?utm_source=DI&utm_medium=paid_performance"
         "&utm_content=goal-PL&utm_campaign=MSCAMP-1259")
 LINKS = [
     BASE + "&promocode=2E483E7LMA&erid=MvGzQC9JbZnS6fV7CYXYQCzv&clid=15448513",
     BASE + "&promocode=D49ZWMYB4P&erid=MvGzQC9JbZnS6fV7CY5HqbAb&clid=15559667",
-    BASE + "&promocode=EMOSM&erid=MvGzQC9JbZnS6fV7CXjqd1wM&clid=15585778",
 ]
 
 
@@ -54,7 +55,7 @@ CREATE TABLE IF NOT EXISTS users(
 CREATE TABLE IF NOT EXISTS apps(
   id INTEGER PRIMARY KEY, user_id INTEGER, link INTEGER, country TEXT, card TEXT,
   fio TEXT, photo TEXT, status TEXT DEFAULT 'wait', paid INTEGER DEFAULT 0,
-  manager INTEGER, reward TEXT);
+  manager INTEGER, reward TEXT, day TEXT);
 CREATE TABLE IF NOT EXISTS rewards(
   id INTEGER PRIMARY KEY, referrer INTEGER, referred INTEGER UNIQUE,
   amount INTEGER, paid INTEGER DEFAULT 0);
@@ -70,7 +71,7 @@ def connect():
     con.executescript(SCHEMA)
     # старая база: добавляем колонки manager (менеджеры) и reward (выбор награды)
     cols = [r["name"] for r in con.execute("PRAGMA table_info(apps)")]
-    for col, kind in (("manager", "INTEGER"), ("reward", "TEXT")):
+    for col, kind in (("manager", "INTEGER"), ("reward", "TEXT"), ("day", "TEXT")):
         if col not in cols:
             con.execute(f"ALTER TABLE apps ADD COLUMN {col} {kind}")
     con.commit()
@@ -113,12 +114,18 @@ def has_app(uid):
                     "AND status!='no'", uid))
 
 
+def today():
+    return datetime.now(TZ).strftime("%Y-%m-%d")
+
+
 def approved(i):
-    return one("SELECT COUNT(*) FROM apps WHERE link=? AND status='ok'", i)[0]
+    """Одобрено по промокоду сегодня (в 00:00 счётчик начинается заново)."""
+    return one("SELECT COUNT(*) FROM apps WHERE link=? AND status='ok' AND day=?",
+               i, today())[0]
 
 
 def exhausted(i):
-    return approved(i) >= LIMITS[i]
+    return i >= len(LINKS) or approved(i) >= LIMITS[i]
 
 
 def places_left(i):
@@ -192,7 +199,8 @@ def decide(app_id, ok):
         app = one("SELECT * FROM apps WHERE id=? AND status='wait'", app_id)
         if not app:
             return None
-        con.execute("UPDATE apps SET status=? WHERE id=?", ("ok" if ok else "no", app_id))
+        con.execute("UPDATE apps SET status=?, day=? WHERE id=?",
+                    ("ok" if ok else "no", today(), app_id))
     return app
 
 
@@ -283,21 +291,42 @@ async def safe_send(bot, chat_id, text, **kw):
 
 
 async def rotate_promos(bot):
-    """Если промокод менеджера выработан, выдаёт следующий и уведомляет."""
+    """Выдаёт менеджерам следующий промокод, если текущий выработан,
+    и возвращает первый свободный после сброса лимитов в 00:00."""
+    target = active_link()
     for m in q("SELECT * FROM managers"):
         cur = m["link"]
-        if cur is not None and not exhausted(cur):
+        if (cur is not None and not exhausted(cur)
+                and not (target is not None and target < cur)):
             continue
-        new = active_link()
-        if new == cur:
+        if target == cur:
             continue
-        run("UPDATE managers SET link=? WHERE id=?", new, m["id"])
-        text = f"⚠️ Промокод №{cur + 1} полностью использован.\n\n" if cur is not None else ""
-        if new is None:
+        run("UPDATE managers SET link=? WHERE id=?", target, m["id"])
+        if cur is None:
+            text = ""
+        elif cur >= len(LINKS):
+            text = f"ℹ️ Промокод №{cur + 1} больше не действует.\n\n"
+        elif exhausted(cur):
+            text = f"⚠️ Промокод №{cur + 1} полностью использован.\n\n"
+        else:
+            text = "🔄 Новый день: лимиты промокодов обновлены.\n\n"
+        if target is None:
             text += "Свободных промокодов больше нет."
         else:
-            text += f"Ваш новый промокод №{new + 1}:\n{LINKS[new]}"
+            text += f"Ваш промокод №{target + 1}:\n{LINKS[target]}"
         await safe_send(bot, m["id"], text)
+
+
+async def midnight_loop(bot):
+    """Каждую ночь в 00:00 лимиты обнуляются сами; здесь рассылаем менеджерам промокоды."""
+    while True:
+        now = datetime.now(TZ)
+        nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=5, microsecond=0)
+        await asyncio.sleep((nxt - now).total_seconds())
+        try:
+            await rotate_promos(bot)
+        except Exception as e:
+            print("Ошибка ночного сброса", e)
 
 
 # ===== ПОЛЬЗОВАТЕЛЬ =====
@@ -366,7 +395,7 @@ async def country(c: CallbackQuery):
 @user_router.callback_query(F.data == "done")
 async def done(c: CallbackQuery):
     u = user(c.from_user.id)
-    if not u or u["link"] is None:
+    if not u or u["link"] is None or u["link"] >= len(LINKS):
         return await say(c, "Сначала выберите страну.", MAIN)
     enter(c)
     await say(c, "🎁 Выберите награду:\n\n"
@@ -383,7 +412,7 @@ async def done(c: CallbackQuery):
 async def choose_reward(c: CallbackQuery):
     kind = c.data[3:]
     u = user(c.from_user.id)
-    if kind not in REWARDS or not u or u["link"] is None:
+    if kind not in REWARDS or not u or u["link"] is None or u["link"] >= len(LINKS):
         return await say(c, "Сначала выберите страну.", MAIN)
     enter(c, f"proof:{kind}")
     text = ("📸 <b>Отправьте одним сообщением:</b>\n"
@@ -452,7 +481,7 @@ def cabinet(uid):
     else:
         i = m["link"]
         promo = (f"Ваш промокод №{i + 1}:\n{LINKS[i]}\n"
-                 f"Осталось мест: {places_left(i)} из {LIMITS[i]}")
+                 f"Осталось мест на сегодня: {places_left(i)} из {LIMITS[i]}")
     return (f"💼 Кабинет менеджера\n\n{promo}\n\n"
             "Люди активируют промокод по ссылке, а вы загружаете их заявки: "
             "скриншот и в подписи номер карты и ФИО.\n\n"
@@ -797,7 +826,7 @@ def stats_text():
     n_ring, n_crypto = (len(due_users(k)) for k in ("ring", "crypto"))
     lines = [f"📊 Статистика\n\nЗашли в бота: {n_users}",
              f"Заявок: на проверке {st.get('wait', 0)}, принято {st.get('ok', 0)}, "
-             f"отклонено {st.get('no', 0)}", "", "Промокоды (принято / лимит):"]
+             f"отклонено {st.get('no', 0)}", "", "Промокоды (принято сегодня / лимит в сутки):"]
     for i in range(len(LINKS)):
         lines.append(f"№{i + 1}: {approved(i)} / {LIMITS[i]}")
     lines += ["", f"К выплате: ракет {n_ring}, CryptoBot {n_crypto} × {CRYPTO_BONUS}₽",
@@ -868,6 +897,7 @@ async def main():
     dp = Dispatcher()
     dp.include_routers(admin_router, user_router)
     await bot.set_my_commands([BotCommand(command="start", description="Запустить бота")])
+    asyncio.create_task(midnight_loop(bot))
     await dp.start_polling(bot)
 
 
