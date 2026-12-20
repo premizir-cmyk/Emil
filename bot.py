@@ -38,7 +38,8 @@ WITHDRAW_MIN = 500   # минимальная сумма вывода на ка�
 REWARDS = {"ring": "🚀 Ракета", "crypto": f"💰 {CRYPTO_BONUS}₽ CryptoBot"}
 LIMITS = [20, 20]    # одобренных заявок в сутки на 1-й и 2-й промокод (общий лимит на всех)
 TZ = timezone(timedelta(hours=3))  # лимиты сбрасываются в 00:00 по Москве
-REVIEWS = ""         # ссылка на отзывы; пустая строка скрывает её
+REVIEWS = "https://t.me/YPluspartnerr"   # канал с отзывами; пустая строка скрывает кнопку
+PAYOUTS = "https://t.me/Epluspartner"    # канал с выплатами; пустая строка скрывает кнопку
 BASE = ("https://plus.yandex.ru/action/gift/45_perf?utm_source=DI&utm_medium=paid_performance"
         "&utm_content=goal-PL&utm_campaign=MSCAMP-1259")
 LINKS = [
@@ -253,8 +254,10 @@ def pay(uid, app_id):
 
 # ===== ОБЩЕЕ =====
 def kb(*rows):
+    """Кнопки по одной в ряд; если вторым значением ссылка (http...), кнопка открывает её."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=t, callback_data=d)] for t, d in rows])
+        [InlineKeyboardButton(text=t, url=d) if d.startswith("http")
+         else InlineKeyboardButton(text=t, callback_data=d)] for t, d in rows])
 
 
 def name(u, uid):
@@ -332,7 +335,9 @@ async def midnight_loop(bot):
 # ===== ПОЛЬЗОВАТЕЛЬ =====
 user_router = Router()
 user_router.message.filter(F.chat.type == "private")
-MAIN = kb(("🔌 Подключить за 100₽", "ring"), ("💰 Заработок за друзей", "earn"))
+MAIN = kb(("🔌 Подключить за 100₽", "ring"), ("💰 Заработок за друзей", "earn"),
+          *([("💸 Канал с выплатами", PAYOUTS)] if PAYOUTS else []),
+          *([("⭐ Отзывы", REVIEWS)] if REVIEWS else []))
 EXAMPLE = "2200 1234 5678 4788\nИванов Иван Иванович"
 SAFE = "Срок действия, CVV и коды из СМС мы НЕ спрашиваем."
 
@@ -353,8 +358,12 @@ async def say(c: CallbackQuery, text, markup=None, photo=None):
 async def start(m: Message):
     touch(m.from_user.id, m.from_user.username)
     text = "👋 Добро пожаловать в бот для заработка и получения подарков!\n\n"
+    if PAYOUTS:
+        text += f"💸 Выплаты: {PAYOUTS}\n"
     if REVIEWS:
-        text += f"Наши отзывы: {REVIEWS}\n\n"
+        text += f"⭐ Отзывы: {REVIEWS}\n"
+    if PAYOUTS or REVIEWS:
+        text += "\n"
     await m.answer(text + "Что хотите получить?", reply_markup=MAIN)
 
 
