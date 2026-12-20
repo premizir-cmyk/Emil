@@ -38,8 +38,8 @@ WITHDRAW_MIN = 500   # минимальная сумма вывода на ка�
 REWARDS = {"ring": "🚀 Ракета", "crypto": f"💰 {CRYPTO_BONUS}₽ CryptoBot"}
 LIMITS = [20, 20]    # одобренных заявок в сутки на 1-й и 2-й промокод (общий лимит на всех)
 TZ = timezone(timedelta(hours=3))  # лимиты сбрасываются в 00:00 по Москве
-REVIEWS = "https://t.me/YPluspartnerr"   # канал с отзывами; пустая строка скрывает кнопку
-PAYOUTS = "https://t.me/Epluspartner"    # канал с выплатами; пустая строка скрывает кнопку
+REVIEWS = "https://t.me/YPluspartnerr"   # канал с отзывами; пустая строка скрывает строку
+PAYOUTS = "https://t.me/Epluspartner"    # канал с выплатами; пустая строка скрывает строку
 BASE = ("https://plus.yandex.ru/action/gift/45_perf?utm_source=DI&utm_medium=paid_performance"
         "&utm_content=goal-PL&utm_campaign=MSCAMP-1259")
 LINKS = [
@@ -335,9 +335,7 @@ async def midnight_loop(bot):
 # ===== ПОЛЬЗОВАТЕЛЬ =====
 user_router = Router()
 user_router.message.filter(F.chat.type == "private")
-MAIN = kb(("🔌 Подключить за 100₽", "ring"), ("💰 Заработок за друзей", "earn"),
-          *([("💸 Канал с выплатами", PAYOUTS)] if PAYOUTS else []),
-          *([("⭐ Отзывы", REVIEWS)] if REVIEWS else []))
+MAIN = kb(("🔌 Подключить за 100₽", "ring"), ("💰 Заработок за друзей", "earn"))
 EXAMPLE = "2200 1234 5678 4788\nИванов Иван Иванович"
 SAFE = "Срок действия, CVV и коды из СМС мы НЕ спрашиваем."
 
