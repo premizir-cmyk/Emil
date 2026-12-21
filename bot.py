@@ -12,8 +12,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, Router, F
-from aiogram.filters import Command, CommandStart
-from aiogram.types import (Message, CallbackQuery, FSInputFile, BotCommand,
+from aiogram.filters import Command, CommandStart, CommandObject
+from aiogram.types import (Message, CallbackQuery, FSInputFile, BotCommand, BotCommandScopeChat,
                            InlineKeyboardMarkup, InlineKeyboardButton)
 
 
@@ -35,6 +35,8 @@ os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 MANAGER_RATE = 100   # ₽ менеджеру за одну одобренную заявку
 CRYPTO_BONUS = 100   # ₽ награда «в CryptoBot» (платите вручную)
 WITHDRAW_MIN = 500   # минимальная сумма вывода на карту
+REF_BONUS = 50       # ₽ пригласившему за одного одобренного друга
+REF_FORCE_RING = True  # приглашённый по ссылке получает только ракету (False — выбор награды)
 REWARDS = {"ring": "🚀 Ракета", "crypto": f"💰 {CRYPTO_BONUS}₽ CryptoBot"}
 LIMITS = [20, 20]    # одобренных заявок в сутки на 1-й и 2-й промокод (общий лимит на всех)
 TZ = timezone(timedelta(hours=3))  # лимиты сбрасываются в 00:00 по Москве
@@ -61,7 +63,7 @@ CREATE TABLE IF NOT EXISTS rewards(
   id INTEGER PRIMARY KEY, referrer INTEGER, referred INTEGER UNIQUE,
   amount INTEGER, paid INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS managers(
-  id INTEGER PRIMARY KEY, link INTEGER, requested INTEGER DEFAULT 0);
+  id INTEGER PRIMARY KEY, link INTEGER, requested INTEGER DEFAULT 0, own INTEGER DEFAULT 0);
 """
 
 
@@ -75,6 +77,9 @@ def connect():
     for col, kind in (("manager", "INTEGER"), ("reward", "TEXT"), ("day", "TEXT")):
         if col not in cols:
             con.execute(f"ALTER TABLE apps ADD COLUMN {col} {kind}")
+    if "own" not in [r["name"] for r in con.execute("PRAGMA table_info(managers)")]:
+        con.execute("ALTER TABLE managers ADD COLUMN own INTEGER DEFAULT 0")
+        con.execute("UPDATE managers SET own=1")  # прежние менеджеры уже пользовались кабинетом
     con.commit()
 
 
@@ -98,11 +103,14 @@ def user(uid):
     return one("SELECT * FROM users WHERE id=?", uid)
 
 
-def touch(uid, username):
+def touch(uid, username, ref=None):
+    """Реферер закрепляется только при первом входе и только если он есть среди менеджеров."""
     if user(uid):
         run("UPDATE users SET username=?, step=NULL WHERE id=?", username, uid)
-    else:
-        run("INSERT INTO users(id, username) VALUES(?,?)", uid, username)
+        return
+    if ref == uid or not (ref and manager(ref)):
+        ref = None
+    run("INSERT INTO users(id, username, ref) VALUES(?,?,?)", uid, username, ref)
 
 
 def manager(uid):
@@ -190,19 +198,29 @@ def scope(mid):
 
 def next_pending(mid=0):
     cond, args = scope(mid)
-    return one("SELECT a.*, u.username FROM apps a JOIN users u ON u.id=a.user_id "
+    return one("SELECT a.*, u.username, u.ref FROM apps a JOIN users u ON u.id=a.user_id "
                "WHERE a.status='wait' AND " + cond + " ORDER BY a.id LIMIT 1", *args)
 
 
 def decide(app_id, ok):
-    """Возвращает заявку, если её только что обработали; None, если уже обработана."""
+    """(заявка, реферер с начислением или None); None, если заявка уже обработана."""
     with con:
         app = one("SELECT * FROM apps WHERE id=? AND status='wait'", app_id)
         if not app:
             return None
         con.execute("UPDATE apps SET status=?, day=? WHERE id=?",
                     ("ok" if ok else "no", today(), app_id))
-    return app
+        rewarded = None
+        ref = None if app["manager"] else user(app["user_id"])["ref"]
+        if ok and ref and manager(ref):
+            # не платим, если «друг» указал карту самого пригласившего
+            own = (one("SELECT 1 FROM users WHERE id=? AND card=?", ref, app["card"])
+                   or one("SELECT 1 FROM apps WHERE user_id=? AND card=?", ref, app["card"]))
+            if not own:
+                cur = con.execute("INSERT OR IGNORE INTO rewards(referrer, referred, amount) "
+                                  "VALUES(?,?,?)", (ref, app["user_id"], REF_BONUS))
+                rewarded = ref if cur.rowcount else None
+    return app, rewarded
 
 
 def mstats(uid):
@@ -213,24 +231,45 @@ def mstats(uid):
     return r["n_ok"], r["n_wait"], r["n_no"], r["n_due"]
 
 
+def ref_stats(uid):
+    """(одобрено друзей, начислено всего, к выплате ₽, друзей к выплате)."""
+    r = one("SELECT COUNT(*) n, COALESCE(SUM(amount),0) total, "
+            "COALESCE(SUM(amount*(1-paid)),0) due, COALESCE(SUM(1-paid),0) due_n "
+            "FROM rewards WHERE referrer=?", uid)
+    return r["n"], r["total"], r["due"], r["due_n"]
+
+
+def friends_wait(uid):
+    """Заявки приглашённых друзей, ещё не проверенные."""
+    return one("SELECT COUNT(*) FROM apps a JOIN users u ON u.id=a.user_id "
+               "WHERE u.ref=? AND a.manager IS NULL AND a.status='wait'", uid)[0]
+
+
 def manager_rows():
     return q("SELECT m.id, m.link, m.requested, u.username, "
              "COALESCE(SUM(a.status='ok'),0) n_ok, COALESCE(SUM(a.status='wait'),0) n_wait, "
-             "COALESCE(SUM(a.status='ok' AND a.paid=0),0) n_due "
+             "COALESCE(SUM(a.status='ok' AND a.paid=0),0) n_due, "
+             "(SELECT COUNT(*) FROM rewards r WHERE r.referrer=m.id) ref_n, "
+             "(SELECT COALESCE(SUM(r.amount*(1-r.paid)),0) FROM rewards r "
+             "WHERE r.referrer=m.id) ref_due "
              "FROM managers m JOIN users u ON u.id=m.id "
              "LEFT JOIN apps a ON a.manager=m.id GROUP BY m.id ORDER BY m.id")
 
 
 def pay_manager(mid, expected):
-    """Закрывает выплату, только если баланс совпадает с тем, что админ видел."""
+    """Закрывает выплату (заявки + друзья), только если сумма совпадает с увиденной админом."""
     with con:
-        cur = con.execute("SELECT COUNT(*) FROM apps WHERE manager=? AND status='ok' "
-                          "AND paid=0", (mid,)).fetchone()[0]
-        if cur == 0 or cur != expected:
+        n_due = con.execute("SELECT COUNT(*) FROM apps WHERE manager=? AND status='ok' "
+                            "AND paid=0", (mid,)).fetchone()[0]
+        ref_due = con.execute("SELECT COALESCE(SUM(amount),0) FROM rewards "
+                              "WHERE referrer=? AND paid=0", (mid,)).fetchone()[0]
+        total = n_due * MANAGER_RATE + ref_due
+        if total == 0 or total != expected:
             return None
         con.execute("UPDATE apps SET paid=1 WHERE manager=? AND status='ok' AND paid=0", (mid,))
+        con.execute("UPDATE rewards SET paid=1 WHERE referrer=? AND paid=0", (mid,))
         con.execute("UPDATE managers SET requested=0 WHERE id=?", (mid,))
-    return cur
+    return total
 
 
 def due_users(kind="ring"):
@@ -297,7 +336,7 @@ async def rotate_promos(bot):
     """Выдаёт менеджерам следующий промокод, если текущий выработан,
     и возвращает первый свободный после сброса лимитов в 00:00."""
     target = active_link()
-    for m in q("SELECT * FROM managers"):
+    for m in q("SELECT * FROM managers WHERE own=1"):
         cur = m["link"]
         if (cur is not None and not exhausted(cur)
                 and not (target is not None and target < cur)):
@@ -335,7 +374,7 @@ async def midnight_loop(bot):
 # ===== ПОЛЬЗОВАТЕЛЬ =====
 user_router = Router()
 user_router.message.filter(F.chat.type == "private")
-MAIN = kb(("🔌 Подключить за 100₽", "ring"), ("💰 Заработок за друзей", "earn"))
+MAIN = kb(("🚀 Ракета (50₽) или 100₽", "ring"), ("💰 Заработок за друзей", "earn"))
 EXAMPLE = "2200 1234 5678 4788\nИванов Иван Иванович"
 SAFE = "Срок действия, CVV и коды из СМС мы НЕ спрашиваем."
 
@@ -352,9 +391,23 @@ async def say(c: CallbackQuery, text, markup=None, photo=None):
     await c.answer()
 
 
+def commands(admin=False):
+    cmds = [BotCommand(command="start", description="Запустить бота")]
+    if admin:
+        cmds.append(BotCommand(command="admin", description="Админ-панель"))
+    return cmds
+
+
 @user_router.message(CommandStart())
-async def start(m: Message):
-    touch(m.from_user.id, m.from_user.username)
+async def start(m: Message, command: CommandObject, bot: Bot):
+    arg = command.args or ""
+    touch(m.from_user.id, m.from_user.username, int(arg) if arg.isdecimal() else None)
+    if m.from_user.id in ADMIN_IDS:  # админу в меню добавляется /admin
+        try:
+            await bot.set_my_commands(commands(True),
+                                      scope=BotCommandScopeChat(chat_id=m.chat.id))
+        except Exception as e:
+            print("Команды админа не заданы", e)
     text = "👋 Добро пожаловать в бот для заработка и получения подарков!\n\n"
     if PAYOUTS:
         text += f"💸 Выплаты: {PAYOUTS}\n"
@@ -383,9 +436,9 @@ async def country(c: CallbackQuery):
     enter(c)
     if has_app(c.from_user.id):
         return await say(c, "⚠️ Вы уже участвовали или ваша заявка на проверке. "
-                         "Повторно пройти акцию нельзя.\n\nНо можно стать менеджером: "
-                         f"за каждую одобренную заявку вы получаете {MANAGER_RATE}₽.",
-                         kb(("💼 Стать менеджером", "earn"), ("⬅️ Назад", "menu")))
+                         "Повторно пройти акцию нельзя.\n\nНо можно зарабатывать на друзьях: "
+                         f"{REF_BONUS}₽ за приглашённого или {MANAGER_RATE}₽ за внесённую заявку.",
+                         kb(("💰 Заработок за друзей", "earn"), ("⬅️ Назад", "menu")))
     link = active_link()
     if link is None:
         return await say(c, "Места по акции закончились.", MAIN)
@@ -404,25 +457,22 @@ async def done(c: CallbackQuery):
     u = user(c.from_user.id)
     if not u or u["link"] is None or u["link"] >= len(LINKS):
         return await say(c, "Сначала выберите страну.", MAIN)
+    if u["ref"] and REF_FORCE_RING:  # пришёл по приглашению: награда — ракета
+        return await ask_proof(c, "ring", "ring", "🎁 Вы пришли по приглашению: вам полагается ракета.\n\n")
     enter(c)
     await say(c, "🎁 Выберите награду:\n\n"
-              "🚀 Ракета — подарок на ваш аккаунт в Telegram\n"
+              "🚀 Ракета (50₽) — подарок на ваш аккаунт в Telegram\n"
               f"💰 {CRYPTO_BONUS}₽ в CryptoBot\n\n"
               "Прямой вывод на карту сейчас недоступен из-за ограничений банка. "
-              f"Вывод на карту возможен от {WITHDRAW_MIN}₽: для этого можно приглашать людей, "
-              f"{MANAGER_RATE}₽ за каждого.",
+              f"Вывод на карту возможен от {WITHDRAW_MIN}₽. Копить можно на друзьях: "
+              f"{REF_BONUS}₽ за приглашённого или {MANAGER_RATE}₽ за внесённую заявку.",
               kb(("🚀 Ракета в подарок", "rw:ring"),
                  (f"💰 {CRYPTO_BONUS}₽ в CryptoBot", "rw:crypto"), ("⬅️ Назад", "ring")))
 
 
-@user_router.callback_query(F.data.startswith("rw:"))
-async def choose_reward(c: CallbackQuery):
-    kind = c.data[3:]
-    u = user(c.from_user.id)
-    if kind not in REWARDS or not u or u["link"] is None or u["link"] >= len(LINKS):
-        return await say(c, "Сначала выберите страну.", MAIN)
+async def ask_proof(c: CallbackQuery, kind, back="done", note=""):
     enter(c, f"proof:{kind}")
-    text = ("📸 <b>Отправьте одним сообщением:</b>\n"
+    text = (note + "📸 <b>Отправьте одним сообщением:</b>\n"
             "• Скриншот страницы подписки\nhttps://plus.yandex.ru/my?from=\n"
             "• В подписи к скриншоту — номер вашей карты и ФИО её владельца\n\n"
             "❗ ФИО пишите именно владельца карты. Участвовать можно один раз: "
@@ -435,15 +485,24 @@ async def choose_reward(c: CallbackQuery):
         text += f"\n\n💰 {CRYPTO_BONUS}₽ придут в CryptoBot на ваш Telegram-аккаунт."
         if not c.from_user.username:
             text += "\n⚠️ У вас не указан username: мы найдём вас по ссылке на аккаунт."
-    back = kb(("⬅️ Назад", "done"))
+    markup = kb(("⬅️ Назад", back))
     if os.path.exists("skrin2.jpg") and len(text) <= 1024:  # картинка и текст одним сообщением
         await c.message.answer_photo(FSInputFile("skrin2.jpg"), caption=text,
-                                     parse_mode="HTML", reply_markup=back)
+                                     parse_mode="HTML", reply_markup=markup)
     else:
         if os.path.exists("skrin2.jpg"):
             await c.message.answer_photo(FSInputFile("skrin2.jpg"))
-        await c.message.answer(text, parse_mode="HTML", reply_markup=back)
+        await c.message.answer(text, parse_mode="HTML", reply_markup=markup)
     await c.answer()
+
+
+@user_router.callback_query(F.data.startswith("rw:"))
+async def choose_reward(c: CallbackQuery):
+    kind = c.data[3:]
+    u = user(c.from_user.id)
+    if kind not in REWARDS or not u or u["link"] is None or u["link"] >= len(LINKS):
+        return await say(c, "Сначала выберите страну.", MAIN)
+    await ask_proof(c, kind)
 
 
 @user_router.message(F.photo)
@@ -464,7 +523,7 @@ async def proof(m: Message, bot: Bot):
             return await m.answer("⚠️ Отказ: данные уже есть в базе!")
         await m.answer(f"✅ Заявка #{app_id} отправлена на проверку. "
                        "Отправьте следующую или вернитесь в кабинет.",
-                       reply_markup=kb(("⬅️ Кабинет", "earn")))
+                       reply_markup=kb(("⬅️ Кабинет", "mself")))
         text = f"🔔 Новая заявка #{app_id} от менеджера {mention(u, u['id'])}"
         button = kb(("📥 Открыть заявки менеджера", f"adm:mq:{u['id']}"))
     else:
@@ -480,6 +539,11 @@ async def proof(m: Message, bot: Bot):
 
 
 # --- менеджер ---
+def balance(uid):
+    """Баланс к выводу: свои заявки + приглашённые друзья."""
+    return mstats(uid)[3] * MANAGER_RATE + ref_stats(uid)[2]
+
+
 def cabinet(uid):
     m = manager(uid)
     n_ok, n_wait, n_no, n_due = mstats(uid)
@@ -489,40 +553,78 @@ def cabinet(uid):
         i = m["link"]
         promo = (f"Ваш промокод №{i + 1}:\n{LINKS[i]}\n"
                  f"Осталось мест на сегодня: {places_left(i)} из {LIMITS[i]}")
-    return (f"💼 Кабинет менеджера\n\n{promo}\n\n"
+    return (f"📤 Вносить данные самому\n\n{promo}\n\n"
             "Люди активируют промокод по ссылке, а вы загружаете их заявки: "
             "скриншот и в подписи номер карты и ФИО.\n\n"
             f"Заявок: одобрено {n_ok}, на проверке {n_wait}, отклонено {n_no}\n"
             f"Оплата: {MANAGER_RATE}₽ за каждую одобренную\n"
-            f"Баланс к выводу: {n_due * MANAGER_RATE}₽ (вывод на карту от {WITHDRAW_MIN}₽)")
+            f"Баланс к выводу: {balance(uid)}₽ (вывод на карту от {WITHDRAW_MIN}₽)")
 
 
 @user_router.callback_query(F.data == "earn")
-async def earn(c: CallbackQuery, bot: Bot):
+async def earn(c: CallbackQuery):
+    enter(c)
+    if not manager(c.from_user.id):
+        run("INSERT INTO managers(id, link) VALUES(?, NULL)", c.from_user.id)
+    await say(c, "💰 Заработок за друзей\n\nВыберите способ:\n\n"
+              f"📤 Вносить данные самому: вы загружаете заявки людей (скриншот, карта, ФИО) "
+              f"и получаете {MANAGER_RATE}₽ за каждую одобренную.\n\n"
+              f"🔗 Приглашать по ссылке: друг сам проходит акцию в боте и получает ракету, "
+              f"а вам {REF_BONUS}₽ за каждого одобренного.\n\n"
+              f"Вывод на карту от {WITHDRAW_MIN}₽.",
+              kb(("📤 Вносить данные самому", "mself"), ("🔗 Приглашать по ссылке", "mref"),
+                 ("💰 Баланс", "mbal"), ("⬅️ Назад", "menu")))
+
+
+@user_router.callback_query(F.data == "mself")
+async def self_cabinet(c: CallbackQuery, bot: Bot):
     enter(c)
     uid = c.from_user.id
     if not manager(uid):
-        run("INSERT INTO managers(id, link) VALUES(?,?)", uid, active_link())
+        run("INSERT INTO managers(id, link) VALUES(?, NULL)", uid)
+    run("UPDATE managers SET own=1 WHERE id=?", uid)
+    if manager(uid)["link"] is None:
+        run("UPDATE managers SET link=? WHERE id=?", active_link(), uid)
     await rotate_promos(bot)
     await say(c, cabinet(uid), kb(("📤 Загрузить заявки", "mup"), ("💰 Баланс", "mbal"),
-                                  ("⬅️ Назад", "menu")))
+                                  ("⬅️ Назад", "earn")))
+
+
+@user_router.callback_query(F.data == "mref")
+async def ref_screen(c: CallbackQuery, bot: Bot):
+    enter(c)
+    uid = c.from_user.id
+    if not manager(uid):
+        run("INSERT INTO managers(id, link) VALUES(?, NULL)", uid)
+    me = await bot.get_me()
+    n, total, due, due_n = ref_stats(uid)
+    joined = one("SELECT COUNT(*) FROM users WHERE ref=?", uid)[0]
+    await say(c, "🔗 Приглашайте друзей\n\n"
+              f"Ваша ссылка:\nhttps://t.me/{me.username}?start={uid}\n\n"
+              "Друг переходит по ссылке, проходит акцию в боте и получает ракету. "
+              f"Вам {REF_BONUS}₽ за каждого одобренного друга.\n\n"
+              f"Перешло по ссылке: {joined}\nОдобрено: {n} ({total}₽)\n"
+              f"На проверке: {friends_wait(uid)}\n\n"
+              f"Вывод на карту от {WITHDRAW_MIN}₽.",
+              kb(("💰 Баланс", "mbal"), ("⬅️ Назад", "earn")))
 
 
 @user_router.callback_query(F.data == "mup")
 async def manager_upload(c: CallbackQuery, bot: Bot):
-    if not manager(c.from_user.id):
-        return await say(c, "Сначала откройте раздел заработка.", MAIN)
+    mg = manager(c.from_user.id)
+    if not mg or not mg["own"]:
+        return await say(c, "Сначала откройте раздел «Вносить данные самому».", MAIN)
     await rotate_promos(bot)
     mg = manager(c.from_user.id)
     if mg["link"] is None:
-        return await say(c, "Свободных промокодов сейчас нет.", kb(("⬅️ Кабинет", "earn")))
+        return await say(c, "Свободных промокодов сейчас нет.", kb(("⬅️ Кабинет", "mself")))
     enter(c, "mapp")
     await say(c, f"📤 Загрузка заявок (промокод №{mg['link'] + 1})\n\n"
               "Отправьте одним сообщением скриншот подписки человека, а в подписи — "
               "номер его карты и ФИО владельца.\n\n"
               f"Пример подписи:\n{EXAMPLE}\n\n{SAFE}\n\n"
               "Заявки можно отправлять одну за другой.",
-              kb(("⬅️ Кабинет", "earn")))
+              kb(("⬅️ Кабинет", "mself")))
 
 
 @user_router.callback_query(F.data == "mbal")
@@ -532,22 +634,26 @@ async def manager_balance(c: CallbackQuery):
     if not manager(uid):
         return await say(c, "Сначала откройте раздел заработка.", MAIN)
     n_ok, n_wait, n_no, n_due = mstats(uid)
+    nref, ref_total, ref_due, ref_due_n = ref_stats(uid)
+    earned = n_ok * MANAGER_RATE + ref_total
+    due_sum = n_due * MANAGER_RATE + ref_due
     u = user(uid)
     details = f"{u['card']}, {u['fio']}" if u["card"] else "не указаны"
-    due_sum = n_due * MANAGER_RATE
-    text = (f"💰 Баланс\n\nОдобрено заявок: {n_ok}\n"
-            f"Начислено всего: {n_ok * MANAGER_RATE}₽\n"
-            f"Уже выплачено: {(n_ok - n_due) * MANAGER_RATE}₽\n"
+    text = (f"💰 Баланс\n\n"
+            f"Свои заявки: одобрено {n_ok} ({n_ok * MANAGER_RATE}₽)\n"
+            f"Приглашённые друзья: одобрено {nref} ({ref_total}₽)\n"
+            f"Начислено всего: {earned}₽\n"
+            f"Уже выплачено: {earned - due_sum}₽\n"
             f"К выводу: {due_sum}₽\n"
-            f"На проверке: {n_wait} заявок\n\nРеквизиты: {details}\n\n"
-            f"Вывод на карту доступен от {WITHDRAW_MIN}₽.")
+            f"На проверке: своих заявок {n_wait}, заявок друзей {friends_wait(uid)}\n\n"
+            f"Реквизиты: {details}\n\nВывод на карту доступен от {WITHDRAW_MIN}₽.")
     rows = []
     if due_sum >= WITHDRAW_MIN:
         rows.append(("💸 Запросить вывод", "mwd"))
     else:
-        text += (f" До вывода не хватает {WITHDRAW_MIN - due_sum}₽: приглашайте людей, "
-                 f"{MANAGER_RATE}₽ за каждого.")
-    await say(c, text, kb(*rows, ("💳 Реквизиты для выплаты", "req"), ("⬅️ Кабинет", "earn")))
+        text += (f" До вывода не хватает {WITHDRAW_MIN - due_sum}₽: приглашайте друзей "
+                 f"({REF_BONUS}₽) или вносите заявки ({MANAGER_RATE}₽).")
+    await say(c, text, kb(*rows, ("💳 Реквизиты для выплаты", "req"), ("⬅️ Назад", "earn")))
 
 
 @user_router.callback_query(F.data == "mwd")
@@ -557,27 +663,32 @@ async def withdraw(c: CallbackQuery, bot: Bot):
     if not mg:
         return await c.answer()
     n_ok, n_wait, n_no, n_due = mstats(uid)
+    nref, ref_total, ref_due, ref_due_n = ref_stats(uid)
+    due_sum = n_due * MANAGER_RATE + ref_due
     u = user(uid)
-    if n_due * MANAGER_RATE < WITHDRAW_MIN:
+    if due_sum < WITHDRAW_MIN:
         return await c.answer(f"Вывод на карту доступен от {WITHDRAW_MIN}₽. "
-                              f"Сейчас у вас {n_due * MANAGER_RATE}₽.", show_alert=True)
+                              f"Сейчас у вас {due_sum}₽.", show_alert=True)
     if not u["card"]:
         return await c.answer("Сначала укажите реквизиты для выплаты.", show_alert=True)
     if mg["requested"]:
         return await c.answer("Запрос уже отправлен. Ждите выплаты.", show_alert=True)
     run("UPDATE managers SET requested=1 WHERE id=?", uid)
     text = (f"💸 Запрос на вывод\n\nМенеджер: {mention(u, uid)}\n"
-            f"К выводу: {n_due * MANAGER_RATE}₽ ({n_due} одобренных заявок)\n"
+            f"К выводу: {due_sum}₽ (своих заявок: {n_due}, друзей: {ref_due_n})\n"
             f"Реквизиты: {u['card']}, {html.escape(u['fio'])}")
     rows = []
+    fw = friends_wait(uid)
     if n_wait:
         text += (f"\n\n⏳ У менеджера ещё {n_wait} непроверенных заявок. "
                  "Можно сначала проверить их, чтобы выплатить всё сразу.")
         rows.append((f"🔍 Проверить заявки ({n_wait})", f"adm:mq:{uid}"))
+    if fw:
+        text += f"\n\n⏳ Заявок приглашённых друзей на проверке: {fw} (общая очередь)."
     rows.append(("💳 Карточка и выплата", f"adm:muser:{uid}"))
     for admin_id in ADMIN_IDS:
         await safe_send(bot, admin_id, text, parse_mode="HTML", reply_markup=kb(*rows))
-    await say(c, "✅ Запрос на вывод отправлен владельцу.", kb(("⬅️ Кабинет", "earn")))
+    await say(c, "✅ Запрос на вывод отправлен владельцу.", kb(("⬅️ Назад", "earn")))
 
 
 @user_router.callback_query(F.data == "req")
@@ -678,6 +789,8 @@ async def show_next(bot: Bot, admin_id: int, mid: int = 0):
         return await bot.send_message(admin_id, "Очередь пуста.", reply_markup=MENU)
     who = "Менеджер" if a["manager"] else "Пользователь"
     reward = "" if a["manager"] else f"\nНаграда: {label(a['reward'])}"
+    if a["ref"] and not a["manager"]:
+        reward += f"\nПригласил: {mention(user(a['ref']), a['ref'])}"
     await bot.send_photo(
         admin_id, a["photo"], parse_mode="HTML",
         caption=f"Заявка #{a['id']}\n{who}: {mention(a, a['user_id'])}{reward}\n"
@@ -703,10 +816,11 @@ async def manager_queue(c: CallbackQuery, bot: Bot):
 
 async def finish(bot: Bot, admin_id: int, app_id: int, ok: bool, reason: str = "",
                  mid: int = 0):
-    app = decide(app_id, ok)
-    if not app:
+    res = decide(app_id, ok)
+    if not res:
         await bot.send_message(admin_id, "Эта заявка уже обработана.")
     else:
+        app, rewarded = res
         markup = None
         if app["manager"]:
             if ok:
@@ -720,15 +834,17 @@ async def finish(bot: Bot, admin_id: int, app_id: int, ok: bool, reason: str = "
                 text = f"🎉 Заявка одобрена! {CRYPTO_BONUS}₽ в CryptoBot отправим на ваш аккаунт."
             else:
                 text = "🎉 Заявка одобрена! Админ отправит вам ракету."
-            text += (f"\n\nХотите больше? Приглашайте людей: {MANAGER_RATE}₽ за каждого, "
-                     f"вывод на карту от {WITHDRAW_MIN}₽.")
-            markup = kb(("💼 Приглашать людей", "earn"))
+            text += (f"\n\nХотите больше? Зарабатывайте на друзьях: {REF_BONUS}₽ за приглашённого "
+                     f"или {MANAGER_RATE}₽ за внесённую заявку, вывод на карту от {WITHDRAW_MIN}₽.")
+            markup = kb(("💰 Заработок за друзей", "earn"))
         else:
             text = "❌ Заявка отклонена."
             if reason:
                 text += f"\nПричина: {reason}"
             text += "\n\nИсправьте и попробуйте снова: /start"
         await safe_send(bot, app["user_id"], text, reply_markup=markup)
+        if rewarded:
+            await safe_send(bot, rewarded, f"💰 Ваш друг прошёл акцию: +{REF_BONUS}₽ на баланс.")
         if ok:
             await rotate_promos(bot)  # если промокод закончился, менеджерам выдаётся следующий
     await show_next(bot, admin_id, mid)
@@ -777,8 +893,9 @@ async def manager_list(c: CallbackQuery):
 
 @admin_router.callback_query(F.data == "adm:mdue")
 async def manager_approved(c: CallbackQuery):
-    rows = [(f"{name(m, m['id'])} — одобрено {m['n_ok']}, к выплате {m['n_due'] * MANAGER_RATE}₽",
-             f"adm:muser:{m['id']}") for m in manager_rows() if m["n_ok"]]
+    rows = [(f"{name(m, m['id'])} — одобрено {m['n_ok'] + m['ref_n']}, "
+             f"к выплате {m['n_due'] * MANAGER_RATE + m['ref_due']}₽", f"adm:muser:{m['id']}")
+            for m in manager_rows() if m["n_ok"] or m["ref_n"]]
     await c.message.answer("Менеджеры (одобренные заявки):" if rows else "Список пуст.",
                            reply_markup=kb(*rows, ("⬅️ Меню", "adm:menu")))
     await c.answer()
@@ -791,18 +908,22 @@ async def manager_card(c: CallbackQuery):
     if not u or not mg:
         return await c.answer("Менеджер не найден", show_alert=True)
     n_ok, n_wait, n_no, n_due = mstats(mid)
+    nref, ref_total, ref_due, ref_due_n = ref_stats(mid)
+    due_sum = n_due * MANAGER_RATE + ref_due
     promo = f"№{mg['link'] + 1}" if mg["link"] is not None else "нет"
     text = (f"{mention(u, mid)}\n"
             f"Карта: {u['card'] or 'не указана'}\nФИО: {html.escape(u['fio'] or '—')}\n\n"
             f"Промокод: {promo}\n"
-            f"Одобрено: {n_ok}, на проверке: {n_wait}, отклонено: {n_no}\n"
-            f"Начислено всего: {n_ok * MANAGER_RATE}₽\n"
-            f"К выплате: {n_due * MANAGER_RATE}₽ ({n_due} заявок)")
+            f"Свои заявки: одобрено {n_ok}, на проверке {n_wait}, отклонено {n_no}\n"
+            f"Друзей одобрено: {nref} ({ref_total}₽), заявок друзей на проверке: "
+            f"{friends_wait(mid)}\n"
+            f"Начислено всего: {n_ok * MANAGER_RATE + ref_total}₽\n"
+            f"К выплате: {due_sum}₽ (своих заявок: {n_due}, друзей: {ref_due_n})")
     if mg["requested"]:
         text += "\n\n💸 Менеджер запросил вывод"
     rows = []
-    if n_due:
-        rows.append((f"💸 Выплачено {n_due * MANAGER_RATE}₽", f"adm:mpay:{mid}:{n_due}"))
+    if due_sum:
+        rows.append((f"💸 Выплачено {due_sum}₽", f"adm:mpay:{mid}:{due_sum}"))
     if n_wait:
         rows.append((f"🔍 Проверить заявки ({n_wait})", f"adm:mq:{mid}"))
     rows.append(("⬅️ К списку", "adm:mdue"))
@@ -813,13 +934,13 @@ async def manager_card(c: CallbackQuery):
 @admin_router.callback_query(F.data.startswith("adm:mpay:"))
 async def manager_paid(c: CallbackQuery, bot: Bot):
     mid, expected = map(int, c.data.split(":")[2:])
-    n = pay_manager(mid, expected)
-    if n is None:
+    amount = pay_manager(mid, expected)
+    if amount is None:
         return await c.answer("Баланс изменился или уже выплачено. Откройте карточку заново.",
                               show_alert=True)
     await c.answer("Отмечено как выплаченное")
     await c.message.edit_reply_markup(reply_markup=kb(("⬅️ К списку", "adm:mdue")))
-    await safe_send(bot, mid, f"✅ Владелец отметил выплату: {n * MANAGER_RATE}₽.")
+    await safe_send(bot, mid, f"✅ Владелец отметил выплату: {amount}₽.")
 
 
 # --- ракеты, статистика ---
@@ -828,8 +949,9 @@ def stats_text():
     st = {r["status"]: r["n"] for r in q("SELECT status, COUNT(*) n FROM apps GROUP BY status")}
     m_count = one("SELECT COUNT(*) FROM managers")[0]
     m_wait = one("SELECT COUNT(*) FROM apps WHERE manager IS NOT NULL AND status='wait'")[0]
-    m_due = one("SELECT COUNT(*) FROM apps WHERE manager IS NOT NULL AND status='ok' "
-                "AND paid=0")[0]
+    m_due = (one("SELECT COUNT(*) FROM apps WHERE manager IS NOT NULL AND status='ok' "
+                 "AND paid=0")[0] * MANAGER_RATE
+             + one("SELECT COALESCE(SUM(amount),0) FROM rewards WHERE paid=0")[0])
     n_ring, n_crypto = (len(due_users(k)) for k in ("ring", "crypto"))
     lines = [f"📊 Статистика\n\nЗашли в бота: {n_users}",
              f"Заявок: на проверке {st.get('wait', 0)}, принято {st.get('ok', 0)}, "
@@ -839,7 +961,7 @@ def stats_text():
     lines += ["", f"К выплате: ракет {n_ring}, CryptoBot {n_crypto} × {CRYPTO_BONUS}₽",
               "", f"Менеджеров: {m_count}",
               f"Заявок менеджеров на проверке: {m_wait}",
-              f"К выплате менеджерам: {m_due * MANAGER_RATE}₽"]
+              f"К выплате менеджерам и рефералам: {m_due}₽"]
     return "\n".join(lines)
 
 
@@ -903,7 +1025,12 @@ async def main():
     bot = Bot(TOKEN)
     dp = Dispatcher()
     dp.include_routers(admin_router, user_router)
-    await bot.set_my_commands([BotCommand(command="start", description="Запустить бота")])
+    await bot.set_my_commands(commands())
+    for admin_id in ADMIN_IDS:  # админам в меню добавляется /admin
+        try:
+            await bot.set_my_commands(commands(True), scope=BotCommandScopeChat(chat_id=admin_id))
+        except Exception as e:
+            print("Команды админа не заданы (он ещё не писал боту):", admin_id, e)
     asyncio.create_task(midnight_loop(bot))
     await dp.start_polling(bot)
 
