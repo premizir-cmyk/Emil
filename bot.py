@@ -38,15 +38,14 @@ WITHDRAW_MIN = 500   # минимальная сумма вывода на ка�
 REF_BONUS = 50       # ₽ пригласившему за одного одобренного друга
 REF_FORCE_RING = True  # приглашённый по ссылке получает только ракету (False — выбор награды)
 REWARDS = {"ring": "🚀 Ракета", "crypto": f"💰 {CRYPTO_BONUS}₽ CryptoBot"}
-LIMITS = [20, 20]    # одобренных заявок в сутки на 1-й и 2-й промокод (общий лимит на всех)
+PROMOCODE = "8JD2ULR5FQ"
+LIMITS = [20]        # одобренных заявок в сутки на промокод (общий лимит на всех)
 TZ = timezone(timedelta(hours=3))  # лимиты сбрасываются в 00:00 по Москве
 REVIEWS = "https://t.me/YPluspartnerr"   # канал с отзывами; пустая строка скрывает строку
 PAYOUTS = "https://t.me/Epluspartner"    # канал с выплатами; пустая строка скрывает строку
-BASE = ("https://plus.yandex.ru/action/gift/45_perf?utm_source=DI&utm_medium=paid_performance"
-        "&utm_content=goal-PL&utm_campaign=MSCAMP-1259")
 LINKS = [
-    BASE + "&promocode=2E483E7LMA&erid=MvGzQC9JbZnS6fV7CYXYQCzv&clid=15448513",
-    BASE + "&promocode=D49ZWMYB4P&erid=MvGzQC9JbZnS6fV7CY5HqbAb&clid=15559667",
+    "https://plus.yandex.ru/action/gift/45_perf?utm_source=DI&utm_medium=paid_performance"
+    f"&utm_content=goal-PL&utm_campaign=MSCAMP-1259&promocode={PROMOCODE}&clid=15704214",
 ]
 
 
@@ -314,6 +313,10 @@ def label(reward):
     return REWARDS.get(reward or "ring", REWARDS["ring"])
 
 
+def promo_block(i):
+    return f"Ваш промокод №{i + 1}:\n{LINKS[i]}\nПромокод: {PROMOCODE}"
+
+
 def parse_requisites(text):
     """'номер карты + ФИО' -> (card, fio) или None."""
     m = re.match(r"\s*((?:\d[ -]?){16,19})\s+(\D{5,100})$", text or "")
@@ -355,7 +358,7 @@ async def rotate_promos(bot):
         if target is None:
             text += "Свободных промокодов больше нет."
         else:
-            text += f"Ваш промокод №{target + 1}:\n{LINKS[target]}"
+            text += promo_block(target)
         await safe_send(bot, m["id"], text)
 
 
@@ -445,6 +448,7 @@ async def country(c: CallbackQuery):
     run("UPDATE users SET link=?, country=? WHERE id=?", link, c.data[2:], c.from_user.id)
     await say(c, "🚀 Получите 45 дней Яндекс Плюса и подарок в профиль Telegram.\n\n"
               f"1. Перейдите по ссылке:\n{LINKS[link]}\n\n"
+              f"Промокод: {PROMOCODE}\n\n"
               "2. Активируйте промокод\n3. Заберите 45 дней Яндекс Плюса\n"
               "4. Переходите к следующему шагу для получения ракеты.\n\n"
               "❗ После бесплатного периода подписка может стать платной. "
@@ -551,7 +555,7 @@ def cabinet(uid):
         promo = "Свободных промокодов сейчас нет."
     else:
         i = m["link"]
-        promo = (f"Ваш промокод №{i + 1}:\n{LINKS[i]}\n"
+        promo = (f"{promo_block(i)}\n"
                  f"Осталось мест на сегодня: {places_left(i)} из {LIMITS[i]}")
     return (f"📤 Вносить данные самому\n\n{promo}\n\n"
             "Люди активируют промокод по ссылке, а вы загружаете их заявки: "
