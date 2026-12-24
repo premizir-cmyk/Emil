@@ -747,51 +747,112 @@ async def backup(m: Message):
     os.remove(path)
 
 
-def parse_known(line):
-    """Строка -> (карта, ФИО или None); номер карты обязателен."""
-    m = re.search(r"(?:\d[ -]?){16,19}", line)
-    if not m:
-        return None
-    card = re.sub(r"\D", "", m[0])
-    rest = re.sub(r"[^A-Za-zА-Яа-яЁё\s-]", " ", line[:m.start()] + " " + line[m.end():])
-    fio = " ".join(t for t in (w.strip("-") for w in rest.split()) if t).upper()
-    return card, (fio if len(fio) >= 5 else None)
+NOISE_WORDS = {"КАРТА", "КАРТЫ", "НОМЕР", "НОМЕРА", "ОЗОН", "БАНК"}
+
+
+def split_line(line):
+    """Строка -> (номер карты или None, слова ФИО заглавными)."""
+    m = re.search(r"\d[\d \-]*\d", line)
+    card = re.sub(r"\D", "", m[0]) if m else None
+    rest = line[:m.start()] + " " + line[m.end():] if m else line
+    if card is not None and len(card) < 12:
+        card = None  # короткое число — не карта
+    rest = re.sub(r"[^A-Za-zА-Яа-яЁё\s-]", " ", rest)
+    words = [w.strip("-") for w in rest.split()]
+    return card, [w.upper() for w in words if len(w) > 1 and w.upper() not in NOISE_WORDS]
+
+
+def parse_list(text):
+    """Разбирает свободный список. Карта и ФИО могут быть в одной строке или в соседних
+    (в любом порядке, с пустыми строками между), ФИО может переноситься на вторую строку.
+    Возвращает (уникальные записи [(карта, ФИО)], проблемы, всего найдено)."""
+    records, problems = [], []
+    pending_card, pending_fio = None, []
+    last = None  # (индекс последней записи, номер её строки)
+    prev = -1    # номер предыдущей непустой строки
+
+    def emit(card, words, i):
+        nonlocal last
+        if 16 <= len(card) <= 19:
+            records.append([card, list(words)])
+            last = (len(records) - 1, i)
+        else:
+            problems.append(f"карта {card}: неверная длина ({len(card)} цифр)")
+
+    def drop_pending():
+        nonlocal pending_card, pending_fio
+        if pending_fio:
+            problems.append("нет карты: " + " ".join(pending_fio))
+        if pending_card:
+            problems.append(f"карта {pending_card}: нет ФИО")
+        pending_card, pending_fio = None, []
+
+    for i, line in enumerate(text.splitlines()):
+        line = line.strip()
+        if not line or re.fullmatch(r"\S+:", line):  # пустая строка или подпись «Имя:»
+            continue
+        card, words = split_line(line)
+        if card and words:
+            drop_pending()
+            emit(card, words, i)
+        elif card:
+            if pending_fio:
+                emit(card, pending_fio, i)
+                pending_fio = []
+            else:
+                if pending_card:
+                    problems.append(f"карта {pending_card}: нет ФИО")
+                pending_card = card
+        elif words:
+            if pending_card:
+                emit(pending_card, words, i)
+                pending_card = None
+            elif len(words) == 1 and pending_fio and len(pending_fio) < 3:
+                pending_fio += words  # продолжение ФИО (отчество на второй строке)
+            elif len(words) == 1 and last and last[1] == prev and len(records[last[0]][1]) < 3:
+                records[last[0]][1].extend(words)
+                last = (last[0], i)
+            else:
+                if pending_fio:
+                    problems.append("нет карты: " + " ".join(pending_fio))
+                pending_fio = words
+        prev = i
+    drop_pending()
+    unique, seen = [], set()
+    for card, words in records:
+        key = (card, " ".join(words))
+        if key not in seen:
+            seen.add(key)
+            unique.append(key)
+    return unique, problems, len(records)
 
 
 def import_known(text):
-    """Добавляет в базу старых участников. Возвращает (добавлено, уже было, пропущено, примеры)."""
-    added = dup = bad = 0
-    examples = []
+    """Добавляет в базу старых участников. Возвращает словарь с итогами."""
+    records, problems, total = parse_list(text)
+    added = dup = 0
     with con:
-        for line in text.splitlines():
-            if not line.strip():
-                continue
-            parsed = parse_known(line)
-            if not parsed:
-                bad += 1
-                if len(examples) < 3:
-                    examples.append(line.strip()[:40])
-                continue
-            card, fio = parsed
-            if one("SELECT 1 FROM known WHERE card=? AND COALESCE(fio,'')=COALESCE(?,'')",
-                   card, fio):
+        for card, fio in records:
+            if one("SELECT 1 FROM known WHERE card=? AND COALESCE(fio,'')=?", card, fio):
                 dup += 1
                 continue
             con.execute("INSERT INTO known(card, fio) VALUES(?,?)", (card, fio))
             added += 1
-    return added, dup, bad, examples
+    return {"added": added, "dup": dup, "found": total, "same": total - len(records),
+            "problems": problems}
 
 
 importing = set()  # админы, от которых ждём список текстом
 
 
 async def do_import(m: Message, text):
-    added, dup, bad, examples = import_known(text)
+    r = import_known(text)
     total = one("SELECT COUNT(*) FROM known")[0]
-    reply = (f"✅ База загружена.\nДобавлено: {added}\nУже были: {dup}\n"
-             f"Пропущено строк без номера карты: {bad}\nВсего в базе: {total}")
-    if examples:
-        reply += "\n\nПримеры пропущенных:\n" + "\n".join(examples)
+    reply = (f"✅ База загружена.\nНайдено записей: {r['found']} (повторов в файле: {r['same']})\n"
+             f"Добавлено: {r['added']}\nУже были в базе: {r['dup']}\n"
+             f"Пропущено: {len(r['problems'])}\nВсего в базе: {total}")
+    if r["problems"]:
+        reply += "\n\nПримеры пропущенного:\n" + "\n".join(p[:60] for p in r["problems"][:5])
     await m.answer(reply)
 
 
@@ -801,8 +862,8 @@ async def import_cmd(m: Message):
     rejecting.pop(m.from_user.id, None)
     total = one("SELECT COUNT(*) FROM known")[0]
     await m.answer("📥 Загрузка базы тех, кто уже делал.\n\n"
-                   "Отправьте файл .txt или .csv (или сообщение), по одной записи в строке: "
-                   "номер карты и ФИО в любом порядке, например:\n"
+                   "Отправьте файл .txt или .csv (или сообщение). Карта и ФИО могут быть в одной "
+                   "строке или в соседних, в любом порядке, с пустыми строками между, например:\n"
                    "2200 1234 5678 4788 Иванов Иван Иванович\n\n"
                    "Номер карты обязателен. Этим людям бот будет отказывать как дублям.\n"
                    f"Сейчас в базе: {total}")
