@@ -39,7 +39,7 @@ REF_BONUS = 50       # ₽ пригласившему за одного одоб
 REF_FORCE_RING = True  # приглашённый по ссылке получает только ракету (False — выбор награды)
 REWARDS = {"ring": "🚀 Ракета", "crypto": f"💰 {CRYPTO_BONUS}₽ CryptoBot"}
 PROMOCODE = "8JD2ULR5FQ"
-LIMITS = [20]        # одобренных заявок в сутки на промокод (общий лимит на всех)
+LIMITS = [30]        # одобренных заявок в сутки на промокод (общий лимит на всех)
 TZ = timezone(timedelta(hours=3))  # лимиты сбрасываются в 00:00 по Москве
 REVIEWS = "https://t.me/YPluspartnerr"   # канал с отзывами; пустая строка скрывает строку
 PAYOUTS = "https://t.me/Epluspartner"    # канал с выплатами; пустая строка скрывает строку
