@@ -5,6 +5,7 @@
 import asyncio
 import difflib
 import html
+import io
 import os
 import re
 import shutil
@@ -38,14 +39,15 @@ WITHDRAW_MIN = 500   # минимальная сумма вывода на ка�
 REF_BONUS = 50       # ₽ пригласившему за одного одобренного друга
 REF_FORCE_RING = True  # приглашённый по ссылке получает только ракету (False — выбор награды)
 REWARDS = {"ring": "🚀 Ракета", "crypto": f"💰 {CRYPTO_BONUS}₽ CryptoBot"}
-PROMOCODE = "8JD2ULR5FQ"
-LIMITS = [30]        # одобренных заявок в сутки на промокод (общий лимит на всех)
+LIMITS = [20, 20]    # одобренных заявок в сутки на 1-й и 2-й промокод (общий лимит на всех)
 TZ = timezone(timedelta(hours=3))  # лимиты сбрасываются в 00:00 по Москве
 REVIEWS = "https://t.me/YPluspartnerr"   # канал с отзывами; пустая строка скрывает строку
 PAYOUTS = "https://t.me/Epluspartner"    # канал с выплатами; пустая строка скрывает строку
+BASE = ("https://plus.yandex.ru/action/gift/45_perf?utm_source=DI&utm_medium=paid_performance"
+        "&utm_content=goal-PL&utm_campaign=MSCAMP-1259")
 LINKS = [
-    "https://plus.yandex.ru/action/gift/45_perf?utm_source=DI&utm_medium=paid_performance"
-    f"&utm_content=goal-PL&utm_campaign=MSCAMP-1259&promocode={PROMOCODE}&clid=15704214",
+    BASE + "&promocode=2E483E7LMA&erid=MvGzQC9JbZnS6fV7CYXYQCzv&clid=15448513",
+    BASE + "&promocode=D49ZWMYB4P&erid=MvGzQC9JbZnS6fV7CY5HqbAb&clid=15559667",
 ]
 
 
@@ -61,6 +63,9 @@ CREATE TABLE IF NOT EXISTS apps(
 CREATE TABLE IF NOT EXISTS rewards(
   id INTEGER PRIMARY KEY, referrer INTEGER, referred INTEGER UNIQUE,
   amount INTEGER, paid INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS known(
+  id INTEGER PRIMARY KEY, card TEXT, fio TEXT);
+CREATE INDEX IF NOT EXISTS known_card ON known(card);
 CREATE TABLE IF NOT EXISTS managers(
   id INTEGER PRIMARY KEY, link INTEGER, requested INTEGER DEFAULT 0, own INTEGER DEFAULT 0);
 """
@@ -155,13 +160,20 @@ def norm_fio(fio):
 def same_person(a, b):
     """Одно и то же ФИО: без отчества, с опечатками (порог 0.88), с перестановкой слов."""
     a, b = norm_fio(a), norm_fio(b)
+    if not a or not b or 2 * min(len(a), len(b)) / (len(a) + len(b)) < 0.88:
+        return False
     a_rev = " ".join(reversed(a.split()))
     return max(difflib.SequenceMatcher(None, a, b).ratio(),
                difflib.SequenceMatcher(None, a_rev, b).ratio()) >= 0.88
 
 
 def duplicate(card, fio, uid=None):
-    """Есть ли уже такая карта или похожее ФИО (среди не отклонённых заявок)."""
+    """Есть ли уже такая карта или похожее ФИО: в загруженной базе или среди заявок."""
+    if one("SELECT 1 FROM known WHERE card=?", card):
+        return True
+    for r in q("SELECT fio FROM known WHERE fio IS NOT NULL"):
+        if same_person(r["fio"], fio):
+            return True
     for r in q("SELECT card, fio, user_id, manager FROM apps WHERE status!='no'"):
         if r["card"] == card or same_person(r["fio"], fio):
             return True
@@ -313,10 +325,6 @@ def label(reward):
     return REWARDS.get(reward or "ring", REWARDS["ring"])
 
 
-def promo_block(i):
-    return f"Ваш промокод №{i + 1}:\n{LINKS[i]}\nПромокод: {PROMOCODE}"
-
-
 def parse_requisites(text):
     """'номер карты + ФИО' -> (card, fio) или None."""
     m = re.match(r"\s*((?:\d[ -]?){16,19})\s+(\D{5,100})$", text or "")
@@ -358,7 +366,7 @@ async def rotate_promos(bot):
         if target is None:
             text += "Свободных промокодов больше нет."
         else:
-            text += promo_block(target)
+            text += f"Ваш промокод №{target + 1}:\n{LINKS[target]}"
         await safe_send(bot, m["id"], text)
 
 
@@ -398,6 +406,7 @@ def commands(admin=False):
     cmds = [BotCommand(command="start", description="Запустить бота")]
     if admin:
         cmds.append(BotCommand(command="admin", description="Админ-панель"))
+        cmds.append(BotCommand(command="import", description="Загрузить базу участников"))
     return cmds
 
 
@@ -448,7 +457,6 @@ async def country(c: CallbackQuery):
     run("UPDATE users SET link=?, country=? WHERE id=?", link, c.data[2:], c.from_user.id)
     await say(c, "🚀 Получите 45 дней Яндекс Плюса и подарок в профиль Telegram.\n\n"
               f"1. Перейдите по ссылке:\n{LINKS[link]}\n\n"
-              f"Промокод: {PROMOCODE}\n\n"
               "2. Активируйте промокод\n3. Заберите 45 дней Яндекс Плюса\n"
               "4. Переходите к следующему шагу для получения ракеты.\n\n"
               "❗ После бесплатного периода подписка может стать платной. "
@@ -555,7 +563,7 @@ def cabinet(uid):
         promo = "Свободных промокодов сейчас нет."
     else:
         i = m["link"]
-        promo = (f"{promo_block(i)}\n"
+        promo = (f"Ваш промокод №{i + 1}:\n{LINKS[i]}\n"
                  f"Осталось мест на сегодня: {places_left(i)} из {LIMITS[i]}")
     return (f"📤 Вносить данные самому\n\n{promo}\n\n"
             "Люди активируют промокод по ссылке, а вы загружаете их заявки: "
@@ -737,6 +745,90 @@ async def backup(m: Message):
     await m.answer_document(FSInputFile(path, filename="data.db"),
                             caption="Копия базы. Чтобы восстановить, отправьте этот файл боту.")
     os.remove(path)
+
+
+def parse_known(line):
+    """Строка -> (карта, ФИО или None); номер карты обязателен."""
+    m = re.search(r"(?:\d[ -]?){16,19}", line)
+    if not m:
+        return None
+    card = re.sub(r"\D", "", m[0])
+    rest = re.sub(r"[^A-Za-zА-Яа-яЁё\s-]", " ", line[:m.start()] + " " + line[m.end():])
+    fio = " ".join(t for t in (w.strip("-") for w in rest.split()) if t).upper()
+    return card, (fio if len(fio) >= 5 else None)
+
+
+def import_known(text):
+    """Добавляет в базу старых участников. Возвращает (добавлено, уже было, пропущено, примеры)."""
+    added = dup = bad = 0
+    examples = []
+    with con:
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            parsed = parse_known(line)
+            if not parsed:
+                bad += 1
+                if len(examples) < 3:
+                    examples.append(line.strip()[:40])
+                continue
+            card, fio = parsed
+            if one("SELECT 1 FROM known WHERE card=? AND COALESCE(fio,'')=COALESCE(?,'')",
+                   card, fio):
+                dup += 1
+                continue
+            con.execute("INSERT INTO known(card, fio) VALUES(?,?)", (card, fio))
+            added += 1
+    return added, dup, bad, examples
+
+
+importing = set()  # админы, от которых ждём список текстом
+
+
+async def do_import(m: Message, text):
+    added, dup, bad, examples = import_known(text)
+    total = one("SELECT COUNT(*) FROM known")[0]
+    reply = (f"✅ База загружена.\nДобавлено: {added}\nУже были: {dup}\n"
+             f"Пропущено строк без номера карты: {bad}\nВсего в базе: {total}")
+    if examples:
+        reply += "\n\nПримеры пропущенных:\n" + "\n".join(examples)
+    await m.answer(reply)
+
+
+@admin_router.message(Command("import"))
+async def import_cmd(m: Message):
+    importing.add(m.from_user.id)
+    rejecting.pop(m.from_user.id, None)
+    total = one("SELECT COUNT(*) FROM known")[0]
+    await m.answer("📥 Загрузка базы тех, кто уже делал.\n\n"
+                   "Отправьте файл .txt или .csv (или сообщение), по одной записи в строке: "
+                   "номер карты и ФИО в любом порядке, например:\n"
+                   "2200 1234 5678 4788 Иванов Иван Иванович\n\n"
+                   "Номер карты обязателен. Этим людям бот будет отказывать как дублям.\n"
+                   f"Сейчас в базе: {total}")
+
+
+@admin_router.message(F.document.file_name.lower().endswith((".txt", ".csv", ".tsv")))
+async def import_file(m: Message, bot: Bot):
+    importing.discard(m.from_user.id)
+    try:
+        buf = io.BytesIO()
+        await bot.download(m.document, destination=buf)
+    except Exception as e:
+        return await m.answer(f"❌ Не удалось скачать файл: {e}")
+    raw = buf.getvalue()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1251", "ignore")
+    await do_import(m, text)
+
+
+@admin_router.message(F.text, ~F.text.startswith("/"),
+                      F.from_user.id.func(lambda uid: uid in importing))
+async def import_text(m: Message):
+    importing.discard(m.from_user.id)
+    await do_import(m, m.text)
 
 
 def valid_db(path):
@@ -962,10 +1054,12 @@ def stats_text():
              f"отклонено {st.get('no', 0)}", "", "Промокоды (принято сегодня / лимит в сутки):"]
     for i in range(len(LINKS)):
         lines.append(f"№{i + 1}: {approved(i)} / {LIMITS[i]}")
+    known_n = one("SELECT COUNT(*) FROM known")[0]
     lines += ["", f"К выплате: ракет {n_ring}, CryptoBot {n_crypto} × {CRYPTO_BONUS}₽",
               "", f"Менеджеров: {m_count}",
               f"Заявок менеджеров на проверке: {m_wait}",
-              f"К выплате менеджерам и рефералам: {m_due}₽"]
+              f"К выплате менеджерам и рефералам: {m_due}₽",
+              "", f"Загружено старых участников: {known_n}"]
     return "\n".join(lines)
 
 
